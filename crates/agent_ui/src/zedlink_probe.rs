@@ -289,6 +289,8 @@ impl ProbePermissions {
             capabilities.extend([
                 "elicitation.respond",
                 "thread.queue.clear",
+                "thread.queue.send_now",
+                "thread.queue.delete",
                 "thread.edit_review.respond",
             ]);
         }
@@ -348,7 +350,10 @@ impl ProbePermissions {
             "approval.respond" | "elicitation.respond" | "thread.edit_review.respond" => {
                 self.approval_decisions
             }
-            "thread.settings.update" | "thread.queue.clear" => self.agent_settings,
+            "thread.settings.update"
+            | "thread.queue.clear"
+            | "thread.queue.send_now"
+            | "thread.queue.delete" => self.agent_settings,
             "terminal.list" | "terminal.snapshot" => self.terminal_read,
             "terminal.input" | "terminal.create" | "terminal.resize" => {
                 self.terminal_read && self.terminal_input
@@ -1605,6 +1610,8 @@ fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
         "thread.queue" => queue_state(&request, state, cx),
         "thread.queue.remove" => remove_queued_request(&request, state, cx),
         "thread.queue.clear" => clear_queue(&request, state, cx),
+        "thread.queue.send_now" => queue_entry_action(&request, QueueAction::SendNow, state, cx),
+        "thread.queue.delete" => queue_entry_action(&request, QueueAction::Delete, state, cx),
         "thread.edit_review" => edit_review_state(&request, state, cx),
         "thread.edit_review.respond" => edit_review_response(&request, state, cx),
         "terminal.create" => terminal_create(&request, state, cx),
@@ -3439,8 +3446,16 @@ fn queue_state(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Valu
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            // The whole text, only when moving it to the phone's composer loses nothing.
+            let editable = preview.len() <= 3000
+                && entry
+                    .content
+                    .iter()
+                    .all(|block| matches!(block, acp::ContentBlock::Text(_)));
             json!({
                 "index": index,
+                "id": entry.id.as_usize(),
+                "text": editable.then_some(preview.as_str()),
                 "preview": preview.chars().take(500).collect::<String>(),
                 "steer": entry.steer,
             })
@@ -3519,6 +3534,72 @@ fn remove_queued_request(request: &ProbeRequest, state: &ProbeState, cx: &mut Ap
         record.outcome = "removed";
     }
     success(&request.request_id, json!({"outcome": "removed"}))
+}
+
+#[derive(Clone, Copy)]
+enum QueueAction {
+    SendNow,
+    Delete,
+}
+
+/// "Send Now" and removal of one queued message, as the desktop queue buttons do them.
+fn queue_entry_action(
+    request: &ProbeRequest,
+    action: QueueAction,
+    state: &ProbeState,
+    cx: &mut App,
+) -> Value {
+    if !matches_instance(request, state) {
+        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
+    }
+    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
+        return error(&request.request_id, "INVALID_REQUEST");
+    };
+    let Some(queue_entry_id) = request
+        .params
+        .get("queue_entry_id")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+    else {
+        return error(&request.request_id, "INVALID_REQUEST");
+    };
+    let Some((_, view)) = exposed_thread_view(thread_id, state, cx) else {
+        return error(&request.request_id, "THREAD_NOT_EXPOSED");
+    };
+    let Some(entry_id) = view
+        .read(cx)
+        .message_queue
+        .iter()
+        .find(|entry| entry.id.as_usize() == queue_entry_id)
+        .map(|entry| entry.id)
+    else {
+        return success(&request.request_id, json!({"outcome": "not_queued"}));
+    };
+    let outcome = match action {
+        QueueAction::Delete => {
+            view.update(cx, |view, cx| {
+                view.remove_from_queue(entry_id, cx);
+                cx.notify();
+            });
+            "removed"
+        }
+        QueueAction::SendNow => {
+            let still_queued = cx.with_window(view.entity_id(), |window, cx| {
+                view.update(cx, |view, cx| {
+                    view.send_queued_message_now(entry_id, window, cx);
+                    cx.notify();
+                    view.message_queue.entry_by_id(entry_id).is_some()
+                })
+            });
+            match still_queued {
+                Some(false) => "sent",
+                // The agent cannot take this content; the desktop shows why.
+                Some(true) => "desktop_review_required",
+                None => return error(&request.request_id, "INSTANCE_UNAVAILABLE"),
+            }
+        }
+    };
+    success(&request.request_id, json!({"outcome": outcome}))
 }
 
 fn clear_queue(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
