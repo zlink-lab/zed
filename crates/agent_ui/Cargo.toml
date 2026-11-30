@@ -107,6 +107,7 @@ settings.workspace = true
 streaming_diff.workspace = true
 task.workspace = true
 telemetry.workspace = true
+tempfile.workspace = true
 terminal.workspace = true
 terminal_view.workspace = true
 text.workspace = true

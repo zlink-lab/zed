@@ -2,7 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, DirBuilder, Permissions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek as _, SeekFrom, Write},
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
         net::{UnixListener, UnixStream},
@@ -58,6 +58,9 @@ const MAX_APPROVAL_INPUT_BYTES: usize = 8192;
 const MAX_THREAD_TITLE_BYTES: usize = 128;
 const MAX_PROJECT_FILES: usize = 1000;
 const MAX_FILE_BYTES: usize = 256 * 1024;
+/// Binary previews: raw bytes per `project.file` response, and the largest file served.
+const FILE_CHUNK_BYTES: usize = 768 * 1024;
+const MAX_BINARY_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_SEARCH_FILES: usize = 500;
 const MAX_SEARCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 200;
@@ -68,6 +71,7 @@ const MAX_TERMINAL_SNAPSHOT_BYTES: usize = 256 * 1024;
 const MAX_TERMINAL_INPUT_BYTES: usize = 16 * 1024;
 
 mod disk_project;
+mod remote_files;
 mod uploads;
 mod workspaces;
 
@@ -105,6 +109,7 @@ struct ProbeState {
     rate_limits: RefCell<HashMap<(String, String), RateLimitRecord>>,
     workspaces: workspaces::WorkspaceState,
     uploads: uploads::UploadState,
+    remote_files: remote_files::RemoteFileState,
 }
 
 impl ProbeState {
@@ -521,6 +526,7 @@ pub fn init(cx: &mut App) {
                 rate_limits: RefCell::new(HashMap::new()),
                 workspaces: Default::default(),
                 uploads: Default::default(),
+                remote_files: Default::default(),
             },
         ))
     })();
@@ -1212,6 +1218,14 @@ fn dispatch_request(request: ProbeRequest, state: &Rc<ProbeState>, cx: &mut App)
     {
         return ProbeResponse::Pending(uploads::upload_commit(&request, state, cx));
     }
+    if request.method == "project.file"
+        && state
+            .permissions
+            .get()
+            .allows(&request.method, &request.params)
+    {
+        return project_file(&request, state, cx);
+    }
     ProbeResponse::Ready(handle_request(request, state, cx))
 }
 
@@ -1629,7 +1643,6 @@ fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
         "debugger.launch" => debugger_launch(&request, state, cx),
         "debugger.control" => debugger_control(&request, state, cx),
         "project.files" | "project.directory" => project_files(&request, state, cx),
-        "project.file" => project_file(&request, state, cx),
         "project.search" => project_search(&request, state, cx),
         "changes.snapshot" => changes_snapshot(&request, state, cx),
         "changes.diff" => changes_diff(&request, state, cx),
@@ -3774,6 +3787,7 @@ fn exposed_thread_entry(
 /// local project that is listed by `workspace.list` but not open.
 enum ProjectSource {
     Worktree {
+        project: Entity<project::Project>,
         worktree: Entity<worktree::Worktree>,
         /// Canonical root of a local worktree; `None` for remote ones, whose files are not on
         /// this machine.
@@ -3834,6 +3848,7 @@ fn project_source(
         None
     };
     Ok(ProjectSource::Worktree {
+        project,
         worktree,
         local_root,
     })
@@ -3876,28 +3891,31 @@ fn excluded_remote_path(path: &str) -> bool {
     )
 }
 
+fn valid_file_path(path: &str) -> bool {
+    let relative = Path::new(path);
+    !path.is_empty()
+        && path.len() <= 1024
+        && !relative.is_absolute()
+        && !excluded_remote_path(path)
+        && relative.components().all(|component| {
+            matches!(component, Component::Normal(_))
+                && component
+                    .as_os_str()
+                    .to_str()
+                    .is_some_and(|part| !part.starts_with('.'))
+        })
+}
+
 fn safe_project_entry(
     path: &str,
     request: &ProbeRequest,
     state: &ProbeState,
     cx: &App,
 ) -> std::result::Result<PathBuf, &'static str> {
-    if path.is_empty() || path.len() > 1024 {
+    if !valid_file_path(path) {
         return Err("INVALID_REQUEST");
     }
     let relative = Path::new(path);
-    if relative.is_absolute()
-        || excluded_remote_path(path)
-        || relative.components().any(|component| {
-            !matches!(component, Component::Normal(_))
-                || component
-                    .as_os_str()
-                    .to_str()
-                    .is_none_or(|part| part.starts_with('.'))
-        })
-    {
-        return Err("INVALID_REQUEST");
-    }
     let (worktree, root) = match project_source(request, state, cx)? {
         ProjectSource::Disk { root } => {
             return disk_project::disk_file(&root, path, WorktreeSettings::get_global(cx));
@@ -3908,6 +3926,7 @@ fn safe_project_entry(
         ProjectSource::Worktree {
             worktree,
             local_root: Some(root),
+            ..
         } => (worktree, root),
     };
     let allowed = worktree.read(cx).entries(false, 0).any(|entry| {
@@ -3947,6 +3966,7 @@ fn project_files(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
                 ProjectSource::Worktree {
                     worktree,
                     local_root,
+                    ..
                 } => {
                     worktree.read(cx).entries(false, 0).any(|entry| {
                         entry.path.as_unix_str() == path
@@ -4058,22 +4078,138 @@ fn read_project_text(path: &Path) -> std::result::Result<(String, bool), &'stati
     Ok((content, truncated))
 }
 
-fn project_file(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
-    let Some(path) = request.params.get("path").and_then(Value::as_str) else {
-        return error(&request.request_id, "INVALID_REQUEST");
+/// Bytes of `path` from `offset`, at most one chunk, and the size of the whole file.
+fn read_project_chunk(
+    path: &Path,
+    offset: u64,
+) -> std::result::Result<(Vec<u8>, u64), &'static str> {
+    let mut file = fs::File::open(path).map_err(|_| "FILE_UNAVAILABLE")?;
+    let size = file.metadata().map_err(|_| "FILE_UNAVAILABLE")?.len();
+    if size > MAX_BINARY_FILE_BYTES {
+        return Err("FILE_TOO_LARGE");
+    }
+    if offset > size {
+        return Err("INVALID_REQUEST");
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| "FILE_UNAVAILABLE")?;
+    let mut bytes = Vec::new();
+    file.take(FILE_CHUNK_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "FILE_UNAVAILABLE")?;
+    Ok((bytes, size))
+}
+
+/// Chat messages name files by absolute path; the listing rules work on project-relative ones.
+fn project_relative_path<'a>(
+    path: &'a str,
+    request: &ProbeRequest,
+    state: &ProbeState,
+    cx: &App,
+) -> std::result::Result<&'a str, &'static str> {
+    if !Path::new(path).is_absolute() {
+        return Ok(path);
+    }
+    let root = match project_source(request, state, cx)? {
+        ProjectSource::Disk { root } => root,
+        ProjectSource::Worktree { worktree, .. } => worktree.read(cx).abs_path().to_path_buf(),
     };
-    let absolute = match safe_project_entry(path, request, state, cx) {
-        Ok(path) => path,
-        Err(code) => return error(&request.request_id, code),
+    strip_project_root(path, &root).ok_or("FILE_UNAVAILABLE")
+}
+
+fn strip_project_root<'a>(path: &'a str, root: &Path) -> Option<&'a str> {
+    Path::new(path)
+        .strip_prefix(root)
+        .ok()?
+        .to_str()
+        .filter(|relative| !relative.is_empty())
+}
+
+/// A validated `project.file` request.
+struct FileRequest {
+    request_id: String,
+    /// Relative to the project root.
+    path: String,
+    /// Set for binary reads (`encoding: "base64"`): where the requested chunk starts. Text
+    /// previews have none.
+    offset: Option<u64>,
+}
+
+fn file_request(
+    request: &ProbeRequest,
+    state: &ProbeState,
+    cx: &App,
+) -> std::result::Result<FileRequest, &'static str> {
+    let path = request
+        .params
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("INVALID_REQUEST")?;
+    let offset = match request.params.get("encoding") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(encoding)) if encoding == "base64" => {
+            Some(match request.params.get("offset") {
+                None => 0,
+                Some(offset) => offset.as_u64().ok_or("INVALID_REQUEST")?,
+            })
+        }
+        Some(_) => return Err("INVALID_REQUEST"),
     };
-    let (content, truncated) = match read_project_text(&absolute) {
-        Ok(content) => content,
-        Err(code) => return error(&request.request_id, code),
+    Ok(FileRequest {
+        request_id: request.request_id.clone(),
+        path: project_relative_path(path, request, state, cx)?.to_string(),
+        offset,
+    })
+}
+
+/// Local files are answered at once; files of SSH projects are downloaded first.
+fn project_file(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> ProbeResponse {
+    let failed = |code| ProbeResponse::Ready(error(&request.request_id, code));
+    let file = match file_request(request, state, cx) {
+        Ok(file) => file,
+        Err(code) => return failed(code),
     };
-    success(
-        &request.request_id,
-        json!({"path": path, "content": content, "truncated": truncated, "provisional": false}),
-    )
+    match project_source(request, state, cx) {
+        Ok(ProjectSource::Worktree {
+            project,
+            worktree,
+            local_root: None,
+        }) => {
+            if !valid_file_path(&file.path) {
+                return failed("INVALID_REQUEST");
+            }
+            remote_files::remote_project_file(file, project, &worktree, state, cx)
+        }
+        Ok(_) => match safe_project_entry(&file.path, request, state, cx) {
+            Ok(absolute) => ProbeResponse::Ready(file_reply(&file, &absolute)),
+            Err(code) => failed(code),
+        },
+        Err(code) => failed(code),
+    }
+}
+
+/// The reply for a file that passed the access checks and is readable at `local`.
+fn file_reply(file: &FileRequest, local: &Path) -> Value {
+    let result = match file.offset {
+        Some(offset) => read_project_chunk(local, offset).map(|(bytes, size)| {
+            json!({
+                "path": file.path,
+                "encoding": "base64",
+                "data": STANDARD.encode(&bytes),
+                "offset": offset,
+                "size": size,
+                "eof": offset + bytes.len() as u64 >= size,
+                "provisional": false,
+            })
+        }),
+        None => read_project_text(local).map(|(content, truncated)| {
+            json!({"path": file.path, "content": content, "truncated": truncated, "provisional": false})
+        }),
+    };
+    match result {
+        Ok(value) => success(&file.request_id, value),
+        Err(code) => error(&file.request_id, code),
+    }
 }
 
 fn search_project_paths(
@@ -4210,6 +4346,7 @@ fn project_search(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> V
         ProjectSource::Worktree {
             worktree,
             local_root: Some(project_root),
+            ..
         } => {
             let mut paths = worktree
                 .read(cx)
@@ -6053,6 +6190,39 @@ fn error(request_id: &str, code: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_files_are_read_in_chunks() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("image.png");
+        let content = (0..FILE_CHUNK_BYTES + 10)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        fs::write(&path, &content).expect("write file");
+        let size = content.len() as u64;
+        let (first, first_size) = read_project_chunk(&path, 0).expect("first chunk");
+        assert_eq!((first.len(), first_size), (FILE_CHUNK_BYTES, size));
+        let (rest, _) = read_project_chunk(&path, first.len() as u64).expect("last chunk");
+        assert_eq!([first, rest].concat(), content);
+        assert_eq!(read_project_chunk(&path, size + 1), Err("INVALID_REQUEST"));
+        fs::File::create(&path)
+            .expect("create file")
+            .set_len(MAX_BINARY_FILE_BYTES + 1)
+            .expect("grow file");
+        assert_eq!(read_project_chunk(&path, 0), Err("FILE_TOO_LARGE"));
+    }
+
+    #[test]
+    fn absolute_paths_are_served_only_inside_the_project_root() {
+        let root = Path::new("/work/project");
+        assert_eq!(
+            strip_project_root("/work/project/media/a.png", root),
+            Some("media/a.png")
+        );
+        assert_eq!(strip_project_root("/work/project", root), None);
+        assert_eq!(strip_project_root("/work/project-other/a.png", root), None);
+        assert_eq!(strip_project_root("/etc/passwd", root), None);
+    }
 
     fn record(agent_id: &str, rate_limit_type: Option<&str>, observed_ms: u64) -> RateLimitRecord {
         RateLimitRecord {
