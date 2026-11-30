@@ -6,7 +6,7 @@ use std::{sync::Arc, time::SystemTime};
 use ::fs::MTime;
 use futures::{FutureExt as _, future::Shared};
 use gpui::AsyncApp;
-use project::{Project, WorktreeId};
+use project::{Project, ProjectEntryId, WorktreeId};
 use tempfile::TempPath;
 
 use super::*;
@@ -42,13 +42,19 @@ pub(super) fn remote_project_file(
     state: &ProbeState,
     cx: &mut App,
 ) -> ProbeResponse {
+    let uploaded = uploaded_file_path(&file.path);
     let worktree = worktree.read(cx);
     let Some((entry_path, size, modified)) = worktree
-        .entries(false, 0)
+        // An upload sits in a git-excluded folder, which counts as ignored.
+        .entries(uploaded, 0)
         .find(|entry| {
             entry.path.as_unix_str() == file.path
                 && !entry.is_dir()
-                && visible_worktree_entry(entry)
+                && if uploaded {
+                    !entry.is_external && !entry.is_fifo && entry.canonical_path.is_none()
+                } else {
+                    visible_worktree_entry(entry)
+                }
         })
         .map(|entry| {
             (
@@ -58,6 +64,16 @@ pub(super) fn remote_project_file(
             )
         })
     else {
+        // Ignored folders are scanned on demand: load the next level, the client asks again.
+        if uploaded
+            && let Some((worktree_id, entry_id)) = unloaded_ancestor(worktree, &file.path)
+            && let Some(expand) = project.update(cx, |project, cx| {
+                project.expand_entry(worktree_id, entry_id, cx)
+            })
+        {
+            expand.detach_and_log_err(cx);
+            return ProbeResponse::Ready(pending_reply(&file));
+        }
         return ProbeResponse::Ready(error(&file.request_id, "FILE_UNAVAILABLE"));
     };
     if size > MAX_BINARY_FILE_BYTES {
@@ -105,12 +121,31 @@ pub(super) fn remote_project_file(
         let mut download = download.fuse();
         futures::select_biased! {
             result = download => downloaded_reply(&file, &result),
-            _ = timer.fuse() => success(
-                &file.request_id,
-                json!({"path": file.path, "outcome": "pending", "provisional": false}),
-            ),
+            _ = timer.fuse() => pending_reply(&file),
         }
     }))
+}
+
+fn pending_reply(file: &FileRequest) -> Value {
+    success(
+        &file.request_id,
+        json!({"path": file.path, "outcome": "pending", "provisional": false}),
+    )
+}
+
+/// The outermost folder above `path` whose contents the worktree has not scanned yet.
+fn unloaded_ancestor(
+    worktree: &worktree::Worktree,
+    path: &str,
+) -> Option<(WorktreeId, ProjectEntryId)> {
+    path.match_indices('/').find_map(|(end, _)| {
+        let folder = RelPath::from_unix_str(&path[..end]).ok()?;
+        let entry = worktree.entry_for_path(folder)?;
+        entry
+            .kind
+            .is_unloaded()
+            .then_some((worktree.id(), entry.id))
+    })
 }
 
 fn downloaded_reply(

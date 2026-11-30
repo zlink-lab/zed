@@ -3891,7 +3891,26 @@ fn excluded_remote_path(path: &str) -> bool {
     )
 }
 
+/// A file the phone itself attached. It sits in a hidden, git-excluded folder, so the rules
+/// for project listings do not apply to reading it back.
+fn uploaded_file_path(path: &str) -> bool {
+    uploads::parse_upload_ref(path).is_some()
+}
+
+/// An upload on this machine, with no symlink anywhere below the (canonical) project root.
+fn local_upload_file(root: &Path, path: &str) -> std::result::Result<PathBuf, &'static str> {
+    let expected = root.join(path);
+    let candidate = fs::canonicalize(&expected).map_err(|_| "FILE_UNAVAILABLE")?;
+    if candidate != expected || !candidate.is_file() {
+        return Err("FILE_UNAVAILABLE");
+    }
+    Ok(candidate)
+}
+
 fn valid_file_path(path: &str) -> bool {
+    if uploaded_file_path(path) {
+        return true;
+    }
     let relative = Path::new(path);
     !path.is_empty()
         && path.len() <= 1024
@@ -3918,6 +3937,9 @@ fn safe_project_entry(
     let relative = Path::new(path);
     let (worktree, root) = match project_source(request, state, cx)? {
         ProjectSource::Disk { root } => {
+            if uploaded_file_path(path) {
+                return local_upload_file(&root, path);
+            }
             return disk_project::disk_file(&root, path, WorktreeSettings::get_global(cx));
         }
         ProjectSource::Worktree {
@@ -3929,6 +3951,9 @@ fn safe_project_entry(
             ..
         } => (worktree, root),
     };
+    if uploaded_file_path(path) {
+        return local_upload_file(&root, path);
+    }
     let allowed = worktree.read(cx).entries(false, 0).any(|entry| {
         entry.path.as_unix_str() == path && !entry.is_dir() && visible_worktree_entry(entry)
     });
@@ -6190,6 +6215,39 @@ fn error(request_id: &str, code: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_are_readable_though_hidden() {
+        assert!(valid_file_path(".zlink/uploads/2026-11-30/photo.jpg"));
+        for path in [
+            ".zlink/uploads/2026-11-30/.env",
+            ".zlink/uploads/2026-11-30/../../../.env",
+            ".zlink/secret.txt",
+            ".env",
+        ] {
+            assert!(!valid_file_path(path), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uploads_behind_symlinks_are_not_served() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = fs::canonicalize(directory.path()).expect("canonical root");
+        let folder = root.join(".zlink/uploads/2026-11-30");
+        fs::create_dir_all(&folder).expect("create folder");
+        fs::write(root.join(".env"), "secret").expect("write file");
+        fs::write(folder.join("photo.jpg"), "photo").expect("write file");
+        std::os::unix::fs::symlink(root.join(".env"), folder.join("link.txt")).expect("symlink");
+        assert_eq!(
+            local_upload_file(&root, ".zlink/uploads/2026-11-30/photo.jpg"),
+            Ok(folder.join("photo.jpg"))
+        );
+        assert_eq!(
+            local_upload_file(&root, ".zlink/uploads/2026-11-30/link.txt"),
+            Err("FILE_UNAVAILABLE")
+        );
+    }
 
     #[test]
     fn binary_files_are_read_in_chunks() {

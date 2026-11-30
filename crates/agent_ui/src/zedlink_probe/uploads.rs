@@ -222,7 +222,7 @@ fn upload_kind(mime_type: &str) -> &'static str {
 }
 
 /// Accepts only `.zlink/uploads/YYYY-MM-DD/<name>` as produced by `project.upload.commit`.
-fn parse_upload_ref(reference: &str) -> Option<&RelPath> {
+pub(super) fn parse_upload_ref(reference: &str) -> Option<&RelPath> {
     let rest = reference
         .strip_prefix(UPLOADS_DIRECTORY)?
         .strip_prefix('/')?;
