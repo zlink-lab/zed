@@ -39,6 +39,7 @@ mod ui;
 mod unicode_confusables;
 #[cfg(unix)]
 mod zedlink_probe;
+pub mod zedlink_read_marks;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -85,6 +86,7 @@ use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::inline_assistant::InlineAssistant;
 pub use crate::message_editor::MessageEditorEvent;
 pub use crate::thread_metadata_store::ThreadId;
+pub use crate::zedlink_read_marks::ZedlinkReadMarks;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
 pub use conversation_view::open_markdown_in_workspace;
 pub use conversation_view::{ConversationView, StateChange};

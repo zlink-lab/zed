@@ -42,11 +42,13 @@ use terminal::TaskStatus;
 use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 use theme::ActiveTheme;
 use util::rel_path::RelPath;
+use workspace::MultiWorkspace;
 use worktree::WorktreeSettings;
 
 use crate::agent_panel::{AgentPanel, CreateThreadOptions};
 use crate::conversation_view::{ConversationView, ThreadView};
-use crate::{Agent, AgentThreadSource};
+use crate::thread_metadata_store::ThreadMetadataStore;
+use crate::{Agent, AgentThreadSource, ZedlinkReadMarks};
 
 const MAX_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TRANSCRIPT_PAGE_BYTES: usize = 256 * 1024;
@@ -224,6 +226,7 @@ impl ProbePermissions {
     fn capabilities(self) -> Vec<&'static str> {
         let mut capabilities = vec![
             "thread.list",
+            "thread.mark_read",
             "agent.limits",
             "thread.snapshot",
             "thread.snapshot.delta",
@@ -1304,6 +1307,7 @@ fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
         }
         "thread.list" => {
             let mut seen = HashSet::new();
+            let viewed_on_desktop = desktop_viewed_thread(cx);
             let threads = loaded_thread_views(state.thread_scope(), cx)
                 .into_iter()
                 .filter_map(|(thread, view)| {
@@ -1335,6 +1339,13 @@ fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
                                 "agent_error": agent_error,
                                 "retry_status": retry_status,
                                 "activity": thread_activity_value(thread),
+                                "desktop_unread": ThreadMetadataStore::global(cx)
+                                    .read(cx)
+                                    .entry_by_session(thread.session_id())
+                                    .is_some_and(|metadata| {
+                                        ZedlinkReadMarks::is_unread(&metadata.thread_id, cx)
+                                    }),
+                                "desktop_viewing": viewed_on_desktop.as_deref() == Some(id.as_str()),
                                 "context": thread.token_usage().map(|usage| json!({
                                     "used_tokens": usage.used_tokens,
                                     "max_tokens": usage.max_tokens,
@@ -1362,6 +1373,7 @@ fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
         "thread.create" => create_thread(&request, state, cx),
         "thread.create.options" => create_thread_options(&request, state, cx),
         "thread.rename" => rename_thread(&request, state, cx),
+        "thread.mark_read" => mark_thread_read(&request, state, cx),
         "thread.unexpose" => unexpose_thread(&request, state),
         "thread.snapshot" => {
             let Some(id) = request.params.get("thread_id").and_then(Value::as_str) else {
@@ -1856,6 +1868,41 @@ fn create_thread_options(request: &ProbeRequest, state: &ProbeState, cx: &mut Ap
             "agents": agents,
         }),
     )
+}
+
+/// The thread on screen in Zed: the agent panel is open in the focused window's active
+/// workspace. An unfocused window does not count, so a Zed left running on a remote desktop
+/// does not mark its last thread read for the phone.
+fn desktop_viewed_thread(cx: &App) -> Option<String> {
+    let window = cx.active_window()?.downcast::<MultiWorkspace>()?;
+    let workspace = window.read(cx).ok()?.workspace().clone();
+    if !AgentPanel::is_visible(&workspace, cx) {
+        return None;
+    }
+    let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
+    let thread = panel.read(cx).active_agent_thread(cx)?;
+    Some(thread.read(cx).session_id().to_string())
+}
+
+/// The phone read the thread: its unread dot in the sidebar goes away.
+fn mark_thread_read(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
+    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
+        return error(&request.request_id, "INVALID_REQUEST");
+    };
+    if !state.exposed_threads.borrow().contains(thread_id) {
+        return error(&request.request_id, "THREAD_NOT_EXPOSED");
+    }
+    let session_id = acp::SessionId::new(thread_id.to_string());
+    let Some(metadata_thread_id) = ThreadMetadataStore::global(cx)
+        .read(cx)
+        .entry_by_session(&session_id)
+        .map(|metadata| metadata.thread_id)
+    else {
+        return success(&request.request_id, json!({"marked": false}));
+    };
+    let was_unread = ZedlinkReadMarks::is_unread(&metadata_thread_id, cx);
+    ZedlinkReadMarks::read_on_phone(metadata_thread_id, cx);
+    success(&request.request_id, json!({"marked": was_unread}))
 }
 
 fn rename_thread(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {

@@ -19,7 +19,8 @@ use agent_ui::{
     AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentThreadSource,
     ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, NewTerminalThread,
     NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
-    ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
+    ThreadTitleRegenerationResult, ZedlinkReadMarks, channels_with_threads,
+    import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
 use chrono::{DateTime, Utc};
@@ -848,6 +849,8 @@ pub struct Sidebar {
     /// Display names of other release channels that have threads available to
     /// import.
     cross_channel_import_channels: Vec<SharedString>,
+    /// Last `ZedlinkReadMarks` sequence whose phone reads cleared this sidebar's dots.
+    zedlink_phone_read_sequence: u64,
 }
 
 impl Sidebar {
@@ -935,6 +938,29 @@ impl Sidebar {
         )
         .detach();
 
+        cx.observe_global::<ZedlinkReadMarks>(|this, cx| {
+            if this.zedlink_phone_read_sequence == ZedlinkReadMarks::sequence(cx) {
+                return;
+            }
+            let reads = ZedlinkReadMarks::phone_reads_after(this.zedlink_phone_read_sequence, cx);
+            this.zedlink_phone_read_sequence = ZedlinkReadMarks::sequence(cx);
+            let mut changed = false;
+            for thread_id in reads {
+                changed |= this.contents.notified_threads.remove(&thread_id);
+            }
+            if changed {
+                this.publish_zedlink_unread(cx);
+                if let Some(multi_workspace) = this.multi_workspace.upgrade() {
+                    multi_workspace.update(cx, |_, cx| cx.notify());
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        let sidebar_id = cx.entity_id();
+        cx.on_release(move |_, cx| ZedlinkReadMarks::forget_sidebar(sidebar_id, cx))
+            .detach();
+
         let channels_with_threads = channels_with_threads(cx);
         cx.spawn(async move |this, cx| {
             let channels = channels_with_threads.await;
@@ -992,6 +1018,7 @@ impl Sidebar {
             update_task: None,
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
+            zedlink_phone_read_sequence: ZedlinkReadMarks::sequence(cx),
         }
     }
 
@@ -2075,6 +2102,7 @@ impl Sidebar {
             self.entry_shapes(multi_workspace.read(cx)).collect();
 
         self.rebuild_contents(cx);
+        self.publish_zedlink_unread(cx);
         self.refresh_refilled_draft_times(cx);
         self.refresh_draft_editor_observations(cx);
 
@@ -2090,6 +2118,10 @@ impl Sidebar {
         }
 
         cx.notify();
+    }
+
+    fn publish_zedlink_unread(&self, cx: &mut Context<Self>) {
+        ZedlinkReadMarks::publish_unread(cx.entity_id(), &self.contents.notified_threads, cx);
     }
 
     /// Splices only the changed entry range, leaving unchanged item measurements intact.
