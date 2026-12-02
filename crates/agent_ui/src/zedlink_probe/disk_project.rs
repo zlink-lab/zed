@@ -165,7 +165,7 @@ pub(super) fn disk_file(
     settings: &WorktreeSettings,
 ) -> std::result::Result<PathBuf, &'static str> {
     let (entries, _) = disk_entries(root, DiskScope::File(path.to_string()), true, 1, settings);
-    if entries.is_empty() && !(ignored_readable_extension(path) && is_listable(path, settings)) {
+    if entries.is_empty() && !is_listable(path, settings) {
         return Err("FILE_UNAVAILABLE");
     }
     let candidate = fs::canonicalize(root.join(path)).map_err(|_| "FILE_UNAVAILABLE")?;
@@ -280,8 +280,6 @@ mod tests {
             Ok(root.join("src/nested/lib.rs"))
         );
         for path in [
-            "build/out.txt",
-            "debug.log",
             "server.crt",
             "secret.pem",
             "src",
@@ -297,16 +295,17 @@ mod tests {
     }
 
     #[test]
-    fn media_in_ignored_folders_is_served_but_not_text_or_excluded_folders() {
+    fn ignored_files_are_served_by_path_but_not_excluded_or_private_ones() {
         let (_directory, root) = project();
-        for path in ["build/shot.png", "node_modules/package/logo.png"] {
-            fs::write(root.join(path), "png").expect("write file");
+        fs::write(root.join("build/shot.png"), "png").expect("write file");
+        for path in ["build/shot.png", "build/out.txt", "debug.log"] {
+            assert_eq!(
+                disk_file(&root, path, &settings()),
+                Ok(root.join(path)),
+                "{path}"
+            );
         }
-        assert_eq!(
-            disk_file(&root, "build/shot.png", &settings()),
-            Ok(root.join("build/shot.png"))
-        );
-        for path in ["build/out.txt", "node_modules/package/logo.png"] {
+        for path in ["node_modules/package/index.js", "server.crt", "secret.pem"] {
             assert_eq!(
                 disk_file(&root, path, &settings()),
                 Err("FILE_UNAVAILABLE"),

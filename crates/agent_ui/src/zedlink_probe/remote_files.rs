@@ -43,8 +43,6 @@ pub(super) fn remote_project_file(
     cx: &mut App,
 ) -> ProbeResponse {
     let uploaded = uploaded_file_path(&file.path);
-    // An upload sits in a git-excluded folder, which counts as ignored.
-    let ignored_folder_file = uploaded || ignored_readable_extension(&file.path);
     let worktree = worktree.read(cx);
     let Some((entry_path, size, modified)) = RelPath::from_unix_str(&file.path)
         .ok()
@@ -54,7 +52,7 @@ pub(super) fn remote_project_file(
                 && if uploaded {
                     !entry.is_external && !entry.is_fifo && entry.canonical_path.is_none()
                 } else {
-                    visible_worktree_entry(entry) || ignored_entry_readable(entry, &file.path)
+                    visible_worktree_entry(entry) || ignored_entry_readable(entry)
                 }
         })
         .map(|entry| {
@@ -66,8 +64,7 @@ pub(super) fn remote_project_file(
         })
     else {
         // Ignored folders are scanned on demand: load the next level, the client asks again.
-        if ignored_folder_file
-            && let Some((worktree_id, entry_id)) = unloaded_ancestor(worktree, &file.path)
+        if let Some((worktree_id, entry_id)) = unloaded_ancestor(worktree, &file.path)
             && let Some(expand) = project.update(cx, |project, cx| {
                 project.expand_entry(worktree_id, entry_id, cx)
             })

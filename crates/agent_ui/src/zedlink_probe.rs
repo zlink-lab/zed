@@ -3907,38 +3907,11 @@ fn local_upload_file(root: &Path, path: &str) -> std::result::Result<PathBuf, &'
     Ok(candidate)
 }
 
-/// Pictures, video, audio and documents are read back by their path even when git ignores their
-/// folder: generated work files live there. Text and code stay behind the ignore rules, because
-/// that is where secrets sit.
-fn ignored_readable_extension(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "png"
-                    | "jpg"
-                    | "jpeg"
-                    | "gif"
-                    | "webp"
-                    | "heic"
-                    | "svg"
-                    | "pdf"
-                    | "mp4"
-                    | "mov"
-                    | "mp3"
-                    | "wav"
-                    | "m4a"
-                    | "md"
-                    | "srt"
-            )
-        })
-}
-
-fn ignored_entry_readable(entry: &worktree::Entry, path: &str) -> bool {
-    ignored_readable_extension(path)
-        && entry.is_ignored
+/// An explicitly named file is read although git ignores it: generated work files live in
+/// ignored folders. Listings still skip ignored files; hidden, private, excluded and external
+/// paths stay closed either way.
+fn ignored_entry_readable(entry: &worktree::Entry) -> bool {
+    entry.is_ignored
         && !entry.is_dir()
         && !entry.is_hidden
         && !entry.is_private
@@ -3999,14 +3972,10 @@ fn safe_project_entry(
         .entry_for_path(RelPath::from_unix_str(path).map_err(|_| "INVALID_REQUEST")?)
     {
         Some(entry) => {
-            !entry.is_dir()
-                && (visible_worktree_entry(entry) || ignored_entry_readable(entry, path))
+            !entry.is_dir() && (visible_worktree_entry(entry) || ignored_entry_readable(entry))
         }
         // The contents of an ignored folder are not scanned, so its files have no entry.
-        None => {
-            ignored_readable_extension(path)
-                && disk_project::is_listable(path, WorktreeSettings::get_global(cx))
-        }
+        None => disk_project::is_listable(path, WorktreeSettings::get_global(cx)),
     };
     if !allowed {
         return Err("FILE_UNAVAILABLE");
@@ -6298,22 +6267,6 @@ mod tests {
             local_upload_file(&root, ".zlink/uploads/2026-11-30/link.txt"),
             Err("FILE_UNAVAILABLE")
         );
-    }
-
-    #[test]
-    fn only_media_and_documents_are_read_from_ignored_folders() {
-        for path in ["shorts/a.png", "x/clip.MP4", "doc.pdf", "notes/scenario.md"] {
-            assert!(ignored_readable_extension(path), "{path}");
-        }
-        for path in [
-            "keys/prod.env",
-            "a/config.json",
-            "token.txt",
-            "main.rs",
-            "image",
-        ] {
-            assert!(!ignored_readable_extension(path), "{path}");
-        }
     }
 
     #[test]
