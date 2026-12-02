@@ -66,7 +66,7 @@ fn unix_relative(root: &Path, path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn is_listable(path: &str, settings: &WorktreeSettings) -> bool {
+pub(super) fn is_listable(path: &str, settings: &WorktreeSettings) -> bool {
     !excluded_remote_path(path)
         && RelPath::from_unix_str(path).is_ok_and(|path| {
             !settings.is_path_private(path)
@@ -165,7 +165,7 @@ pub(super) fn disk_file(
     settings: &WorktreeSettings,
 ) -> std::result::Result<PathBuf, &'static str> {
     let (entries, _) = disk_entries(root, DiskScope::File(path.to_string()), true, 1, settings);
-    if entries.is_empty() {
+    if entries.is_empty() && !(ignored_readable_extension(path) && is_listable(path, settings)) {
         return Err("FILE_UNAVAILABLE");
     }
     let candidate = fs::canonicalize(root.join(path)).map_err(|_| "FILE_UNAVAILABLE")?;
@@ -286,7 +286,27 @@ mod tests {
             "secret.pem",
             "src",
             "missing.rs",
+            "build/missing.png",
         ] {
+            assert_eq!(
+                disk_file(&root, path, &settings()),
+                Err("FILE_UNAVAILABLE"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn media_in_ignored_folders_is_served_but_not_text_or_excluded_folders() {
+        let (_directory, root) = project();
+        for path in ["build/shot.png", "node_modules/package/logo.png"] {
+            fs::write(root.join(path), "png").expect("write file");
+        }
+        assert_eq!(
+            disk_file(&root, "build/shot.png", &settings()),
+            Ok(root.join("build/shot.png"))
+        );
+        for path in ["build/out.txt", "node_modules/package/logo.png"] {
             assert_eq!(
                 disk_file(&root, path, &settings()),
                 Err("FILE_UNAVAILABLE"),
