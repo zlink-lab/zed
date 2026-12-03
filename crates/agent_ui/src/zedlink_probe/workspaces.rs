@@ -212,14 +212,18 @@ fn collect_hosts(state: &WorkspaceState, cx: &App) -> Vec<HostRecord> {
             }
         }
         for workspace in multi_workspace.workspaces() {
-            let key = workspace.read(cx).project().read(cx).project_group_key(cx);
+            let project = workspace.read(cx).project().read(cx);
+            let key = project.project_group_key(cx);
             let paths = key.path_list().paths().to_vec();
             if !paths.is_empty() {
-                host_entry(&mut hosts, key.host())
+                // A dead SSH project is reported closed so the phone reopens it
+                // (`workspace.open` reconnects it) before creating a thread there.
+                let live = !project.is_disconnected(cx);
+                let record = host_entry(&mut hosts, key.host())
                     .projects
                     .entry(paths)
-                    .or_default()
-                    .open = true;
+                    .or_default();
+                record.open |= live;
             }
         }
     }
@@ -454,12 +458,24 @@ pub(super) fn workspace_open(request: &ProbeRequest, state: &ProbeState, cx: &mu
     };
     let path_list = PathList::new(&paths);
     let id = project_id(host_id, path_list.paths());
-    let already_open = open_workspaces(cx).iter().any(|workspace| {
-        let key = workspace.read(cx).project().read(cx).project_group_key(cx);
-        key.path_list() == &path_list && host_id_matches(key.host(), host_id)
-    });
-    if already_open {
+    let matching = open_workspaces(cx)
+        .into_iter()
+        .filter(|workspace| {
+            let key = workspace.read(cx).project().read(cx).project_group_key(cx);
+            key.path_list() == &path_list && host_id_matches(key.host(), host_id)
+        })
+        .collect::<Vec<_>>();
+    if matching
+        .iter()
+        .any(|workspace| !workspace.read(cx).project().read(cx).is_disconnected(cx))
+    {
         return success(&request.request_id, json!({ "outcome": "open" }));
+    }
+    if let Some(dead) = matching.first() {
+        if let Err(code) = reconnect_workspace(id, dead, None, cx) {
+            return error(&request.request_id, code);
+        }
+        return success(&request.request_id, json!({ "outcome": "opening" }));
     }
     if !state.workspaces.opening.borrow().contains(&id) {
         if let Err(code) = open_workspace(id, path_list, options, None, cx) {
@@ -561,6 +577,116 @@ fn open_workspace(
     Ok(())
 }
 
+fn is_live_workspace_for(
+    workspace: &Entity<Workspace>,
+    options: &RemoteConnectionOptions,
+    paths: &PathList,
+    cx: &App,
+) -> bool {
+    let workspace = workspace.read(cx);
+    let project = workspace.project().read(cx);
+    !project.is_disconnected(cx)
+        && project.remote_connection_options(cx) == Some(options)
+        && &PathList::new(&workspace.root_paths(cx)) == paths
+}
+
+/// An SSH project whose remote server has exited (it quits ten minutes after its last
+/// client is gone, e.g. while the laptop sleeps) stays dead until it is reopened. This
+/// reopens it the way the "Reconnect" button of Zed's disconnected overlay does, then
+/// optionally loads a thread into the fresh workspace.
+pub(super) fn reconnect_workspace(
+    project_id: String,
+    dead: &Entity<Workspace>,
+    thread: Option<ThreadMetadata>,
+    cx: &mut App,
+) -> Result<(), &'static str> {
+    let Some(state) = probe_state(cx) else {
+        return Err("INSTANCE_UNAVAILABLE");
+    };
+    if state.workspaces.opening.borrow().contains(&project_id) {
+        return Ok(());
+    }
+    let (options, paths, app_state) = {
+        let workspace = dead.read(cx);
+        let Some(options) = workspace
+            .project()
+            .read(cx)
+            .remote_connection_options(cx)
+            .cloned()
+        else {
+            return Err("WORKSPACE_UNAVAILABLE");
+        };
+        let paths = workspace
+            .root_paths(cx)
+            .iter()
+            .map(|path| path.to_path_buf())
+            .collect::<Vec<_>>();
+        (options, paths, workspace.app_state().clone())
+    };
+    let window = multi_workspace_windows(cx)
+        .into_iter()
+        .find(|window| {
+            window.read(cx).is_ok_and(|multi_workspace| {
+                multi_workspace
+                    .workspaces()
+                    .any(|candidate| candidate == dead)
+            })
+        })
+        .ok_or("WORKSPACE_UNAVAILABLE")?;
+
+    state
+        .workspaces
+        .opening
+        .borrow_mut()
+        .insert(project_id.clone());
+    state
+        .workspaces
+        .open_errors
+        .borrow_mut()
+        .remove(&project_id);
+    log::info!("zedlink: reconnecting a disconnected remote project");
+    cx.spawn(async move |cx| {
+        let result = recent_projects::open_remote_project(
+            options.clone(),
+            paths.clone(),
+            app_state,
+            workspace::OpenOptions {
+                requesting_window: Some(window),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        state.workspaces.opening.borrow_mut().remove(&project_id);
+        let path_list = PathList::new(&paths);
+        let reconnected = window.update(cx, |multi_workspace, window, cx| {
+            let workspace = multi_workspace
+                .workspaces()
+                .find(|candidate| is_live_workspace_for(candidate, &options, &path_list, cx))
+                .cloned();
+            if let (Some(workspace), Some(thread)) = (workspace.as_ref(), thread) {
+                load_thread_in_workspace(workspace, thread, window, cx);
+            }
+            workspace.is_some()
+        });
+        let failure = match (result, reconnected) {
+            (Err(open_error), _) | (_, Err(open_error)) => Some(format!("{open_error:#}")),
+            (Ok(_), Ok(false)) => Some("Zed could not reconnect to the remote server".to_string()),
+            (Ok(_), Ok(true)) => None,
+        };
+        if let Some(failure) = failure {
+            log::warn!("zedlink: remote project reconnect failed: {failure}");
+            state
+                .workspaces
+                .open_errors
+                .borrow_mut()
+                .insert(project_id, failure.chars().take(512).collect());
+        }
+    })
+    .detach();
+    Ok(())
+}
+
 fn load_thread_in_workspace(
     workspace: &Entity<Workspace>,
     metadata: ThreadMetadata,
@@ -643,12 +769,22 @@ pub(super) fn thread_open(request: &ProbeRequest, state: &ProbeState, cx: &mut A
 
     let host = metadata.remote_connection.clone();
     let folder_paths = metadata.folder_paths().clone();
-    let existing = open_workspaces(cx).into_iter().find(|workspace| {
-        let workspace = workspace.read(cx);
-        workspace.project().read(cx).remote_connection_options(cx) == host.as_ref()
-            && PathList::new(&workspace.root_paths(cx)) == folder_paths
-    });
-    if let Some(workspace) = existing {
+    let (live, dead): (Vec<_>, Vec<_>) = open_workspaces(cx)
+        .into_iter()
+        .filter(|workspace| {
+            let workspace = workspace.read(cx);
+            workspace.project().read(cx).remote_connection_options(cx) == host.as_ref()
+                && PathList::new(&workspace.root_paths(cx)) == folder_paths
+        })
+        .partition(|workspace| !workspace.read(cx).project().read(cx).is_disconnected(cx));
+    if let (None, Some(dead)) = (live.first(), dead.first()) {
+        let id = project_id(&host_id(host.as_ref()), folder_paths.paths());
+        if let Err(code) = reconnect_workspace(id, dead, Some(metadata), cx) {
+            return error(&request.request_id, code);
+        }
+        return success(&request.request_id, json!({ "outcome": "loading" }));
+    }
+    if let Some(workspace) = live.into_iter().next() {
         let window = multi_workspace_windows(cx).into_iter().find(|window| {
             window.read(cx).is_ok_and(|multi_workspace| {
                 multi_workspace

@@ -1722,32 +1722,49 @@ fn create_thread(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
         }
     }
 
-    let panel = workspace::AppState::global(cx)
+    let matching_workspaces = workspace::AppState::global(cx)
         .workspace_store
         .read(cx)
         .workspaces()
         .filter_map(|workspace| workspace.upgrade())
-        .find_map(|workspace| {
-            let workspace = workspace.read(cx);
-            let project = workspace.project().clone();
-            let matches_project = match target_project_id.as_deref() {
+        .filter(|workspace| {
+            let project = workspace.read(cx).project();
+            match target_project_id.as_deref() {
                 Some(target) => {
-                    workspaces::thread_workspace_value(&project, cx)["project_id"].as_str()
+                    workspaces::thread_workspace_value(project, cx)["project_id"].as_str()
                         == Some(target)
                 }
                 None => project
                     .read(cx)
                     .visible_worktrees(cx)
                     .any(|worktree| worktree.read(cx).abs_path().as_ref() == state.project_root),
-            };
-            matches_project
-                .then(|| {
-                    workspace
-                        .panel::<AgentPanel>(cx)
-                        .map(|panel| (panel, project))
-                })
-                .flatten()
-        });
+            }
+        })
+        .collect::<Vec<_>>();
+    // A thread created in a dead SSH project never starts its agent, so the phone would
+    // wait forever. Reconnect the project instead; the phone retries the same request.
+    let (live_workspaces, dead_workspaces): (Vec<_>, Vec<_>) = matching_workspaces
+        .into_iter()
+        .partition(|workspace| !workspace.read(cx).project().read(cx).is_disconnected(cx));
+    if let (None, Some(dead), Some(target)) = (
+        live_workspaces.first(),
+        dead_workspaces.first(),
+        target_project_id.as_ref(),
+    ) {
+        if let Err(code) = workspaces::reconnect_workspace(target.clone(), dead, None, cx) {
+            return error(&request.request_id, code);
+        }
+        return success(
+            &request.request_id,
+            json!({"outcome": "creating", "provisional": true}),
+        );
+    }
+    let panel = live_workspaces.iter().find_map(|workspace| {
+        let workspace = workspace.read(cx);
+        workspace
+            .panel::<AgentPanel>(cx)
+            .map(|panel| (panel, workspace.project().clone()))
+    });
     let Some((panel, project)) = panel else {
         return error(&request.request_id, "INSTANCE_UNAVAILABLE");
     };
