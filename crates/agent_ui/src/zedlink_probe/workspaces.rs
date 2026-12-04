@@ -45,6 +45,12 @@ struct HostRecord {
 #[derive(Default)]
 struct ProjectRecord {
     open: bool,
+    /// A window still holds this project with its remote connection lost.
+    disconnected: bool,
+    /// Unix seconds of the next automatic reconnect of the Disconnected overlay.
+    reconnect_at: Option<u64>,
+    /// The connection modal of a reconnect is up over the dead project.
+    reconnecting: bool,
     threads: Vec<ThreadMetadata>,
 }
 
@@ -219,11 +225,34 @@ fn collect_hosts(state: &WorkspaceState, cx: &App) -> Vec<HostRecord> {
                 // A dead SSH project is reported closed so the phone reopens it
                 // (`workspace.open` reconnects it) before creating a thread there.
                 let live = !project.is_disconnected(cx);
+                let reconnect_at = if live {
+                    None
+                } else {
+                    workspace
+                        .read(cx)
+                        .active_modal::<recent_projects::disconnected_overlay::DisconnectedOverlay>(
+                            cx,
+                        )
+                        .and_then(|overlay| overlay.read(cx).time_until_reconnect())
+                        .and_then(|delay| {
+                            (std::time::SystemTime::now() + delay)
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                        })
+                        .map(|time| time.as_secs())
+                };
                 let record = host_entry(&mut hosts, key.host())
                     .projects
                     .entry(paths)
                     .or_default();
                 record.open |= live;
+                record.disconnected |= !live;
+                record.reconnect_at = record.reconnect_at.or(reconnect_at);
+                record.reconnecting |= !live
+                    && workspace
+                        .read(cx)
+                        .active_modal::<recent_projects::RemoteConnectionModal>(cx)
+                        .is_some();
             }
         }
     }
@@ -277,7 +306,7 @@ fn host_value(
         .map(|(paths, project)| {
             let id = project_id(&host.id, paths);
             let mut threads = project.threads.iter().collect::<Vec<_>>();
-            threads.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+            threads.sort_by_key(|thread| std::cmp::Reverse(thread.updated_at));
             let updated_at = threads.first().map(|thread| thread.updated_at);
             let threads = threads
                 .into_iter()
@@ -304,7 +333,10 @@ fn host_value(
                 "paths": paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
                 "name": name,
                 "open": project.open,
-                "opening": state.opening.borrow().contains(&id),
+                "disconnected": project.disconnected && !project.open,
+                "reconnect_at": project.reconnect_at.filter(|_| !project.open),
+                "opening": state.opening.borrow().contains(&id)
+                    || (project.reconnecting && !project.open),
                 "error": state.open_errors.borrow().get(&id),
                 "threads": threads,
             });
@@ -606,7 +638,15 @@ pub(super) fn reconnect_workspace(
     if state.workspaces.opening.borrow().contains(&project_id) {
         return Ok(());
     }
-    let (options, paths, app_state) = {
+    // An automatic attempt of the Disconnected overlay is already connecting.
+    if dead
+        .read(cx)
+        .active_modal::<recent_projects::RemoteConnectionModal>(cx)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let (options, paths) = {
         let workspace = dead.read(cx);
         let Some(options) = workspace
             .project()
@@ -621,7 +661,7 @@ pub(super) fn reconnect_workspace(
             .iter()
             .map(|path| path.to_path_buf())
             .collect::<Vec<_>>();
-        (options, paths, workspace.app_state().clone())
+        (options, paths)
     };
     let window = multi_workspace_windows(cx)
         .into_iter()
@@ -645,18 +685,17 @@ pub(super) fn reconnect_workspace(
         .borrow_mut()
         .remove(&project_id);
     log::info!("zedlink: reconnecting a disconnected remote project");
+    let dead = dead.clone();
     cx.spawn(async move |cx| {
-        let result = recent_projects::open_remote_project(
-            options.clone(),
-            paths.clone(),
-            app_state,
-            workspace::OpenOptions {
-                requesting_window: Some(window),
-                ..Default::default()
-            },
-            cx,
-        )
-        .await;
+        // Unlike `open_remote_project`, a failure does not leave a Retry/Cancel prompt on the
+        // desktop; the Disconnected overlay returns and keeps retrying.
+        let result = match window.update(cx, |_, window, cx| {
+            recent_projects::disconnected_overlay::reconnect_in_background(&dead, 1, window, cx)
+        }) {
+            Ok(Some(task)) => task.await,
+            Ok(None) => Err(anyhow::anyhow!("the project is not a remote one")),
+            Err(error) => Err(error),
+        };
         state.workspaces.opening.borrow_mut().remove(&project_id);
         let path_list = PathList::new(&paths);
         let reconnected = window.update(cx, |multi_workspace, window, cx| {

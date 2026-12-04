@@ -128,6 +128,54 @@ pub async fn open_remote_project(
     open_options: workspace::OpenOptions,
     cx: &mut AsyncApp,
 ) -> Result<WindowHandle<MultiWorkspace>> {
+    open_remote_project_impl(connection_options, paths, app_state, open_options, true, cx).await
+}
+
+/// The user cancelled the connection modal of [`reconnect_remote_project_quietly`].
+#[derive(Debug)]
+pub struct ReconnectCancelled;
+
+impl std::fmt::Display for ReconnectCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "reconnect cancelled")
+    }
+}
+
+impl std::error::Error for ReconnectCancelled {}
+
+/// Reconnects a dead remote project in its own window without asking to retry on failure,
+/// so that the caller can retry on its own schedule. A cancel from the connection modal is
+/// reported as [`ReconnectCancelled`].
+pub async fn reconnect_remote_project_quietly(
+    connection_options: RemoteConnectionOptions,
+    paths: Vec<PathBuf>,
+    app_state: Arc<AppState>,
+    window: WindowHandle<MultiWorkspace>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    open_remote_project_impl(
+        connection_options,
+        paths,
+        app_state,
+        workspace::OpenOptions {
+            requesting_window: Some(window),
+            ..Default::default()
+        },
+        false,
+        cx,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn open_remote_project_impl(
+    connection_options: RemoteConnectionOptions,
+    paths: Vec<PathBuf>,
+    app_state: Arc<AppState>,
+    open_options: workspace::OpenOptions,
+    prompt_on_failure: bool,
+    cx: &mut AsyncApp,
+) -> Result<WindowHandle<MultiWorkspace>> {
     let created_new_window = open_options.requesting_window.is_none();
 
     let existing = find_existing_workspace(
@@ -288,7 +336,12 @@ pub async fn open_remote_project(
             }
         })?;
 
-        let Some(delegate) = delegate else { break };
+        let Some(delegate) = delegate else {
+            if !prompt_on_failure {
+                anyhow::bail!("could not show the connection modal");
+            }
+            break;
+        };
 
         let connection = remote::connect(connection_options.clone(), delegate.clone(), cx);
         let connection = select! {
@@ -299,6 +352,9 @@ pub async fn open_remote_project(
                     }
                 });
 
+                if !prompt_on_failure {
+                    return Err(ReconnectCancelled.into());
+                }
                 break;
             },
             result = connection.fuse() => result,
@@ -312,6 +368,9 @@ pub async fn open_remote_project(
                     }
                 });
                 log::error!("Failed to open project: {e:#}");
+                if !prompt_on_failure {
+                    return Err(e);
+                }
                 let response = window
                     .update(cx, |_, window, cx| {
                         window.prompt(
@@ -373,6 +432,18 @@ pub async fn open_remote_project(
         match opened {
             Err(e) => {
                 log::error!("Failed to open project: {e:#}");
+                if !prompt_on_failure {
+                    initial_workspace.update(cx, |workspace, cx| {
+                        trusted_worktrees::track_worktree_trust(
+                            workspace.project().read(cx).worktree_store(),
+                            None,
+                            None,
+                            None,
+                            cx,
+                        );
+                    });
+                    return Err(e);
+                }
                 let response = window
                     .update(cx, |_, window, cx| {
                         window.prompt(
@@ -512,6 +583,7 @@ mod tests {
     use remote_server::{HeadlessAppState, HeadlessProject};
     use rpc::proto;
     use serde_json::json;
+    use std::time::Duration;
     use util::path;
     use workspace::find_existing_workspace;
 
@@ -1098,6 +1170,103 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_reconnects_automatically_when_server_stops(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let executor = cx.executor();
+        cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+        server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+
+        let (opts, server_session, connect_guard) = RemoteClient::fake_server(cx, server_cx);
+        let remote_fs = FakeFs::new(server_cx.executor());
+        remote_fs
+            .insert_tree(path!("/project"), json!({ "main.rs": "fn main() {}" }))
+            .await;
+        server_cx.update(HeadlessProject::init);
+        let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
+        let start_server = |session, server_cx: &mut TestAppContext| {
+            server_cx.new(|cx| {
+                HeadlessProject::new(
+                    HeadlessAppState {
+                        session,
+                        fs: remote_fs.clone(),
+                        http_client: Arc::new(BlockedHttpClient),
+                        node_runtime: NodeRuntime::unavailable(),
+                        languages: languages.clone(),
+                        extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
+                        startup_time: std::time::Instant::now(),
+                    },
+                    false,
+                    cx,
+                )
+            })
+        };
+        let _headless = start_server(server_session, server_cx);
+        drop(connect_guard);
+
+        let mut async_cx = cx.to_async();
+        let window = open_remote_project(
+            opts.clone(),
+            vec![PathBuf::from(path!("/project"))],
+            app_state,
+            workspace::OpenOptions::default(),
+            &mut async_cx,
+        )
+        .await
+        .expect("initial open should succeed");
+        executor.run_until_parked();
+
+        let state = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |multi_workspace, _, cx| {
+                    let workspace = multi_workspace.workspace().read(cx);
+                    (
+                        workspace.project().read(cx).is_disconnected(cx),
+                        workspace
+                            .active_modal::<crate::DisconnectedOverlay>(cx)
+                            .is_some(),
+                    )
+                })
+                .unwrap()
+        };
+
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                let client = multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .remote_client()
+                    .expect("should have remote client");
+                client.update(cx, |client, cx| client.force_server_not_running(cx));
+            })
+            .unwrap();
+        executor.run_until_parked();
+        assert_eq!(
+            state(cx),
+            (true, true),
+            "the immediate attempt has no server to reach, so the overlay waits for the next one"
+        );
+
+        let (server_session_2, connect_guard_2) =
+            RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _headless_2 = start_server(server_session_2, server_cx);
+        drop(connect_guard_2);
+
+        executor.advance_clock(Duration::from_secs(6));
+        executor.run_until_parked();
+        assert_eq!(
+            state(cx),
+            (false, false),
+            "the scheduled attempt should reconnect without a click"
+        );
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
     }
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
