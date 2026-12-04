@@ -28,7 +28,9 @@ use git::{
     repository::{DiffType, RepoPath},
     status::{FileStatus, StageStatus},
 };
-use gpui::{App, AppContext, ClipboardItem, Entity, Global, Subscription, Task, TaskExt as _};
+use gpui::{
+    App, AppContext, ClipboardItem, Entity, EntityId, Global, Subscription, Task, TaskExt as _,
+};
 use language_model::LanguageModelRegistry;
 use project::{TaskSourceKind, debugger::session::ThreadId};
 use serde::Deserialize;
@@ -99,7 +101,8 @@ struct ProbeState {
     submissions: RefCell<HashMap<String, SubmissionRecord>>,
     creations: RefCell<HashMap<String, CreationRecord>>,
     exposed_threads: RefCell<HashSet<String>>,
-    subscriptions: RefCell<HashMap<String, Subscription>>,
+    /// Thread id → the `AcpThread` entity its events are read from.
+    subscriptions: RefCell<HashMap<String, (EntityId, Subscription)>>,
     events: RefCell<HashMap<String, ThreadEvents>>,
     diffs: RefCell<HashMap<String, DiffRecord>>,
     searches: RefCell<HashMap<String, SearchRecord>>,
@@ -651,17 +654,34 @@ pub(crate) fn toggle_thread_exposure(thread: &Entity<AcpThread>, cx: &mut App) -
 
 fn expose_all_threads_if_enabled(state: &Rc<ProbeState>, cx: &mut App) {
     workspaces::expose_requested_threads(state, cx);
-    if !state.permissions.get().expose_all_threads {
-        return;
-    }
+    let expose_all = state.permissions.get().expose_all_threads;
+    let mut seen = HashSet::new();
+    // Also moves the subscription of an exposed thread that Zed reloaded or that a
+    // reconnected project loaded again: that is a new entity, the old one stays silent.
+    // Only the first view of each thread counts, which is the one in a live project.
     for (thread, _) in loaded_thread_views(state.thread_scope(), cx) {
-        expose_thread(state, &thread, cx);
+        let id = thread.read(cx).session_id().to_string();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if expose_all || state.exposed_threads.borrow().contains(&id) {
+            expose_thread(state, &thread, cx);
+        }
     }
 }
 
+/// Exposes the thread, or moves its subscription to this entity; event sequence numbers
+/// go on from where they were.
 fn expose_thread(state: &Rc<ProbeState>, thread: &Entity<AcpThread>, cx: &mut App) {
     let id = thread.read(cx).session_id().to_string();
-    if state.exposed_threads.borrow().contains(&id) {
+    let entity_id = thread.entity_id();
+    if state.exposed_threads.borrow().contains(&id)
+        && state
+            .subscriptions
+            .borrow()
+            .get(&id)
+            .is_some_and(|(subscribed, _)| *subscribed == entity_id)
+    {
         return;
     }
     let subscription = cx.subscribe(thread, {
@@ -745,7 +765,7 @@ fn expose_thread(state: &Rc<ProbeState>, thread: &Entity<AcpThread>, cx: &mut Ap
     state
         .subscriptions
         .borrow_mut()
-        .insert(id.clone(), subscription);
+        .insert(id.clone(), (entity_id, subscription));
     state.exposed_threads.borrow_mut().insert(id);
 }
 
@@ -4954,6 +4974,14 @@ fn send_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Val
         Ok(entry) => entry,
         Err(code) => return error(&request.request_id, code),
     };
+    if thread.read(cx).project().read(cx).is_disconnected(cx) {
+        // The message would go nowhere. The project reconnects and the thread loads into it
+        // meanwhile; the phone or the autopilot sends again after BUSY.
+        if let Err(code) = workspaces::load_saved_thread(thread_id, cx) {
+            log::warn!("zedlink: a thread of a disconnected project cannot be reloaded: {code}");
+        }
+        return error(&request.request_id, "BUSY");
+    }
     let slash_name = text
         .trim_start()
         .strip_prefix('/')
@@ -6253,6 +6281,9 @@ fn loaded_thread_views(
             }
         }
     }
+    // A reconnected SSH project can leave the dead copy of a thread loaded next to the live
+    // one; lookups take the first match, which must be the live one.
+    threads.sort_by_key(|(thread, _)| thread.read(cx).project().read(cx).is_disconnected(cx));
     threads
 }
 

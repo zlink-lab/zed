@@ -742,9 +742,14 @@ pub(super) fn thread_open(request: &ProbeRequest, state: &ProbeState, cx: &mut A
     else {
         return error(&request.request_id, "INVALID_REQUEST");
     };
+    // A copy left in a disconnected project does not count: the project is reconnected.
     let loaded = loaded_thread_views(None, cx)
         .into_iter()
-        .any(|(thread, _)| thread.read(cx).session_id().to_string() == session_id);
+        .any(|(thread, _)| {
+            let thread = thread.read(cx);
+            thread.session_id().to_string() == session_id
+                && !thread.project().read(cx).is_disconnected(cx)
+        });
     state
         .workspaces
         .pending_thread_exposures
@@ -753,18 +758,31 @@ pub(super) fn thread_open(request: &ProbeRequest, state: &ProbeState, cx: &mut A
     if loaded {
         return success(&request.request_id, json!({ "outcome": "loaded" }));
     }
+    match load_saved_thread(session_id, cx) {
+        Ok(()) => success(&request.request_id, json!({ "outcome": "loading" })),
+        Err(code) => {
+            if code == "THREAD_NOT_FOUND" {
+                state
+                    .workspaces
+                    .pending_thread_exposures
+                    .borrow_mut()
+                    .remove(session_id);
+            }
+            error(&request.request_id, code)
+        }
+    }
+}
+
+/// Loads a saved thread into a live workspace of its project: reconnects a disconnected
+/// SSH project, or opens the project first.
+pub(super) fn load_saved_thread(session_id: &str, cx: &mut App) -> Result<(), &'static str> {
     let Some(metadata) = ThreadMetadataStore::try_global(cx).and_then(|store| {
         store
             .read(cx)
             .entry_by_session(&acp::SessionId::new(session_id.to_string()))
             .cloned()
     }) else {
-        state
-            .workspaces
-            .pending_thread_exposures
-            .borrow_mut()
-            .remove(session_id);
-        return error(&request.request_id, "THREAD_NOT_FOUND");
+        return Err("THREAD_NOT_FOUND");
     };
 
     let host = metadata.remote_connection.clone();
@@ -779,10 +797,7 @@ pub(super) fn thread_open(request: &ProbeRequest, state: &ProbeState, cx: &mut A
         .partition(|workspace| !workspace.read(cx).project().read(cx).is_disconnected(cx));
     if let (None, Some(dead)) = (live.first(), dead.first()) {
         let id = project_id(&host_id(host.as_ref()), folder_paths.paths());
-        if let Err(code) = reconnect_workspace(id, dead, Some(metadata), cx) {
-            return error(&request.request_id, code);
-        }
-        return success(&request.request_id, json!({ "outcome": "loading" }));
+        return reconnect_workspace(id, dead, Some(metadata), cx);
     }
     if let Some(workspace) = live.into_iter().next() {
         let window = multi_workspace_windows(cx).into_iter().find(|window| {
@@ -793,24 +808,17 @@ pub(super) fn thread_open(request: &ProbeRequest, state: &ProbeState, cx: &mut A
             })
         });
         let Some(window) = window else {
-            return error(&request.request_id, "WORKSPACE_UNAVAILABLE");
+            return Err("WORKSPACE_UNAVAILABLE");
         };
-        if window
+        return window
             .update(cx, |_, window, cx| {
                 load_thread_in_workspace(&workspace, metadata, window, cx)
             })
-            .is_err()
-        {
-            return error(&request.request_id, "WORKSPACE_UNAVAILABLE");
-        }
-        return success(&request.request_id, json!({ "outcome": "loading" }));
+            .map_err(|_| "WORKSPACE_UNAVAILABLE");
     }
 
     let id = project_id(&host_id(host.as_ref()), folder_paths.paths());
-    if let Err(code) = open_workspace(id, folder_paths, host, Some(metadata), cx) {
-        return error(&request.request_id, code);
-    }
-    success(&request.request_id, json!({ "outcome": "loading" }))
+    open_workspace(id, folder_paths, host, Some(metadata), cx)
 }
 
 /// Exposes threads that a client asked to open once Zed has loaded them.
