@@ -1,3 +1,4 @@
+use crate::disconnected_overlay::DisconnectedOverlay;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -251,6 +252,11 @@ pub async fn open_remote_project(
             move |_multi_workspace: &mut MultiWorkspace, window, cx| {
                 window.activate_window();
                 initial_workspace.update(cx, |workspace, cx| {
+                    // Over a dead project this overlay refuses to be replaced, and the
+                    // connection modal that the connection needs would never open.
+                    if let Some(overlay) = workspace.active_modal::<DisconnectedOverlay>(cx) {
+                        overlay.update(cx, |overlay, _| overlay.allow_dismissal());
+                    }
                     workspace.hide_modal(window, cx);
                     workspace.toggle_modal(window, cx, |window, cx| {
                         RemoteConnectionModal::new(&connection_options, paths, window, cx)
@@ -1016,6 +1022,19 @@ mod tests {
 
         executor.run_until_parked();
 
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_modal::<crate::DisconnectedOverlay>(cx)
+                        .is_some(),
+                    "the disconnected overlay should be shown"
+                );
+            })
+            .unwrap();
+
         // Register a new mock server under the same options so the reconnect
         // path can establish a fresh connection.
         let (server_session_2, connect_guard_2) =
@@ -1071,6 +1090,10 @@ mod tests {
                     assert!(
                         workspace.project().read(cx).is_remote(),
                         "project should be remote after reconnect"
+                    );
+                    assert!(
+                        !workspace.project().read(cx).is_disconnected(cx),
+                        "project should be connected after reconnect"
                     );
                 });
             })

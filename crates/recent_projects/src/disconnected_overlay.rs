@@ -41,6 +41,12 @@ impl ModalView for DisconnectedOverlay {
 }
 
 impl DisconnectedOverlay {
+    /// Lets another modal take this one's place, for a reconnect that did not start from
+    /// its button.
+    pub(crate) fn allow_dismissal(&mut self) {
+        self.finished = true;
+    }
+
     pub fn register(
         workspace: &mut Workspace,
         window: Option<&mut Window>,
