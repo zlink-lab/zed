@@ -73,6 +73,7 @@ const MAX_ATTACHMENTS: usize = 8;
 const MAX_DIFF_BYTES: usize = 512 * 1024;
 const MAX_TERMINAL_SNAPSHOT_BYTES: usize = 256 * 1024;
 const MAX_TERMINAL_INPUT_BYTES: usize = 16 * 1024;
+const MAX_SEND_TEXT_BYTES: usize = 32 * 1024;
 
 mod disk_project;
 mod remote_files;
@@ -242,6 +243,7 @@ impl ProbePermissions {
             "thread.queue.remove",
             "thread.edit_review",
             "thread.send",
+            "thread.send.text_32k",
             "thread.cancel",
             "thread.subagents",
             "subagent.cancel",
@@ -267,7 +269,11 @@ impl ProbePermissions {
             ]);
         }
         if self.attachments {
-            capabilities.extend(["thread.attachments", "thread.rewind_image"]);
+            capabilities.extend([
+                "thread.attachments",
+                "thread.rewind_image",
+                "thread.send.attachments_only",
+            ]);
             capabilities.extend([
                 "project.upload.begin",
                 "project.upload.chunk",
@@ -3544,7 +3550,7 @@ fn queue_state(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Valu
                 .collect::<Vec<_>>()
                 .join("\n");
             // The whole text, only when moving it to the phone's composer loses nothing.
-            let editable = preview.len() <= 3000
+            let editable = preview.len() <= MAX_SEND_TEXT_BYTES
                 && entry
                     .content
                     .iter()
@@ -4935,7 +4941,14 @@ fn send_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Val
     let Some(text) = request.params.get("text").and_then(Value::as_str) else {
         return error(&request.request_id, "INVALID_REQUEST");
     };
-    if text.trim().is_empty() || text.len() > 3000 {
+    let has_attachments = ["context_paths", "uploads", "upload_refs"].iter().any(|key| {
+        request
+            .params
+            .get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|values| !values.is_empty())
+    });
+    if (text.trim().is_empty() && !has_attachments) || text.len() > MAX_SEND_TEXT_BYTES {
         return error(&request.request_id, "INVALID_REQUEST");
     }
     if request.params.get("instance_id").and_then(Value::as_str) != Some(state.instance_id.as_str())
@@ -5089,7 +5102,11 @@ fn send_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Val
         return error(&request.request_id, "INSTANCE_UNAVAILABLE");
     }
 
-    let mut content = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
+    // The model API refuses an empty text block, so a message of attachments alone has none.
+    let mut content = Vec::new();
+    if !text.trim().is_empty() {
+        content.push(acp::ContentBlock::Text(acp::TextContent::new(text)));
+    }
     match attachment_content(request, state, cx) {
         Ok(attachments) => content.extend(attachments),
         Err(code) => return error(&request.request_id, code),
