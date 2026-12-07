@@ -271,6 +271,8 @@ struct DownloadingFile {
     chunks: Vec<u8>,
     total_size: u64,
     file_id: Option<u64>, // Set when we receive the State message
+    /// Told once the file is on disk (or failed to get there).
+    written: Option<futures::channel::oneshot::Sender<Result<()>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3328,6 +3330,7 @@ impl Project {
         static NEXT_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let file_id = NEXT_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
+        let (written_tx, written_rx) = futures::channel::oneshot::channel();
         // Register BEFORE sending request to avoid race condition
         let key = (worktree_id, path_str.clone());
         log::debug!(
@@ -3342,6 +3345,7 @@ impl Project {
                 chunks: Vec::new(),
                 total_size: 0,
                 file_id: Some(file_id),
+                written: Some(written_tx),
             },
         );
         log::debug!(
@@ -3361,8 +3365,12 @@ impl Project {
                 .await?;
 
             log::debug!("download_file: got response, file_id={}", response.file_id);
-            // The file_id is set from the State message, we just confirm the request succeeded
-            Ok(())
+            // The server sends every chunk before it responds, but the chunks are
+            // written to disk by another handler: wait until the file is complete,
+            // so that callers can open it right away.
+            written_rx
+                .await
+                .map_err(|_| anyhow!("download of {path_str} was interrupted"))?
         })
     }
 
@@ -6419,7 +6427,7 @@ impl Project {
                     let key = (worktree_id, path);
                     log::debug!("handle_create_file_for_peer: looking up key={:?}", key);
 
-                    let empty_file_destination: Option<PathBuf> = {
+                    let empty_file_destination: Option<DownloadingFile> = {
                         let mut files = downloading_files.lock();
                         log::trace!(
                             "handle_create_file_for_peer: current downloading_files keys: {:?}",
@@ -6443,18 +6451,20 @@ impl Project {
 
                         if state.content_size == 0 {
                             // No chunks will arrive for an empty file; write it now.
-                            files.remove(&key).map(|entry| entry.destination_path)
+                            files.remove(&key)
                         } else {
                             None
                         }
                     };
 
-                    if let Some(destination) = empty_file_destination {
+                    if let Some(entry) = empty_file_destination {
+                        let destination = entry.destination_path;
                         log::debug!(
                             "handle_create_file_for_peer: writing empty file to {:?}",
                             destination
                         );
-                        match smol::fs::write(&destination, &[] as &[u8]).await {
+                        let result = smol::fs::write(&destination, &[] as &[u8]).await;
+                        match &result {
                             Ok(_) => log::info!(
                                 "handle_create_file_for_peer: successfully wrote file to {:?}",
                                 destination
@@ -6463,6 +6473,9 @@ impl Project {
                                 "handle_create_file_for_peer: failed to write empty file: {:?}",
                                 e
                             ),
+                        }
+                        if let Some(written) = entry.written {
+                            written.send(result.map_err(Into::into)).ok();
                         }
                     }
                 } else {
@@ -6477,13 +6490,15 @@ impl Project {
                 );
 
                 // Extract data while holding the lock, then release it before await
-                let (key_to_remove, write_info): (
-                    Option<(WorktreeId, String)>,
-                    Option<(PathBuf, Vec<u8>)>,
-                ) = {
+                type WriteInfo = (
+                    PathBuf,
+                    Vec<u8>,
+                    Option<futures::channel::oneshot::Sender<Result<()>>>,
+                );
+                let (key_to_remove, write_info): (Option<(WorktreeId, String)>, Option<WriteInfo>) = {
                     let mut files = downloading_files.lock();
                     let mut found_key: Option<(WorktreeId, String)> = None;
-                    let mut write_data: Option<(PathBuf, Vec<u8>)> = None;
+                    let mut write_data: Option<WriteInfo> = None;
 
                     for (key, file_entry) in files.iter_mut() {
                         if file_entry.file_id == Some(chunk.file_id) {
@@ -6500,7 +6515,8 @@ impl Project {
                                 let destination = file_entry.destination_path.clone();
                                 let content = std::mem::take(&mut file_entry.chunks);
                                 found_key = Some(key.clone());
-                                write_data = Some((destination, content));
+                                write_data =
+                                    Some((destination, content, file_entry.written.take()));
                             }
                             break;
                         }
@@ -6509,13 +6525,14 @@ impl Project {
                 }; // MutexGuard is dropped here
 
                 // Perform the async write outside the lock
-                if let Some((destination, content)) = write_info {
+                if let Some((destination, content, written)) = write_info {
                     log::debug!(
                         "handle_create_file_for_peer: writing {} bytes to {:?}",
                         content.len(),
                         destination
                     );
-                    match smol::fs::write(&destination, &content).await {
+                    let result = smol::fs::write(&destination, &content).await;
+                    match &result {
                         Ok(_) => log::info!(
                             "handle_create_file_for_peer: successfully wrote file to {:?}",
                             destination
@@ -6524,6 +6541,9 @@ impl Project {
                             "handle_create_file_for_peer: failed to write file: {:?}",
                             e
                         ),
+                    }
+                    if let Some(written) = written {
+                        written.send(result.map_err(Into::into)).ok();
                     }
                 }
 

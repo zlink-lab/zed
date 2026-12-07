@@ -197,6 +197,10 @@
   "restore_on_file_reopen": true,
   // Whether to reveal an already open file in an existing pane instead of opening it in the active pane.
   "reveal_if_open": false,
+  // File extensions that the project panel opens in the system's default application
+  // instead of a tab. Files of remote projects are downloaded to the local cache first
+  // (~/.cache/zed/remote-files on Linux). Set to [] to open everything in Zed.
+  "open_in_default_app": ["mp4", "mov", "webm", "mkv", "avi", "pdf"],
   // Whether to automatically close files that have been deleted on disk.
   "close_on_file_delete": false,
   // Whether invoking a panel's ToggleFocus action while the panel is already

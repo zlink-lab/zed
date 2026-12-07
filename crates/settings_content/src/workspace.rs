@@ -75,6 +75,12 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: false
     pub reveal_if_open: Option<bool>,
+    /// File extensions that the project panel opens in the system's default
+    /// application instead of a tab. Files of remote projects are downloaded to
+    /// the local cache first. Matching ignores case and a leading dot.
+    ///
+    /// Default: ["mp4", "mov", "webm", "mkv", "avi", "pdf"]
+    pub open_in_default_app: Option<Vec<String>>,
     /// The size of the workspace split drop targets on the outer edges.
     /// Given as a fraction that will be multiplied by the smaller dimension of the workspace.
     ///

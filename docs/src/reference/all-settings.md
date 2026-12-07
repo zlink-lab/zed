@@ -4901,6 +4901,16 @@ List of strings containing any combination of:
 
 `boolean` values
 
+## Open in Default App {#open-in-default-app}
+
+- Description: File extensions that the project panel opens in the system's default application instead of a tab. Files of remote projects are downloaded to the local cache first (`~/.cache/zed/remote-files` on Linux) and opened from there. Matching ignores case and a leading dot. The "Open in Default App" item of the project panel's context menu and the button on the "Could not open file" tab work for remote projects too.
+- Setting: `open_in_default_app`
+- Default: `["mp4", "mov", "webm", "mkv", "avi", "pdf"]`
+
+**Options**
+
+A list of file extensions, for example `["mp4", "pdf"]`. Use `[]` to open every file in Zed.
+
 ## Restore on File Reopen
 
 - Description: Whether to attempt to restore previous file's state when opening it again. The state is stored per pane.

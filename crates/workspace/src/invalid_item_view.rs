@@ -1,6 +1,6 @@
 use std::{fmt, path::Path, sync::Arc};
 
-use gpui::{Entity, EventEmitter, FocusHandle, Focusable};
+use gpui::{Entity, EventEmitter, FocusHandle, Focusable, WeakEntity};
 use project::{ProjectPath, Worktree};
 use ui::{
     App, Button, ButtonCommon, ButtonStyle, Clickable, Context, FluentBuilder, InteractiveElement,
@@ -9,7 +9,7 @@ use ui::{
 };
 use zed_actions::workspace::OpenWithSystem;
 
-use crate::{Item, ItemNavHistory, Workspace};
+use crate::{Item, ItemNavHistory, Workspace, notifications::NotifyTaskExt as _};
 
 /// A view to display when a certain buffer/image/other item fails to open.
 pub struct InvalidItemView {
@@ -21,6 +21,8 @@ pub struct InvalidItemView {
     focus_handle: FocusHandle,
     project_identity: Option<(Entity<Worktree>, ProjectPath)>,
     nav_history: Option<ItemNavHistory>,
+    /// Set for files of remote projects: they are downloaded before opening.
+    remote_workspace: Option<WeakEntity<Workspace>>,
 }
 
 impl InvalidItemView {
@@ -38,6 +40,7 @@ impl InvalidItemView {
             focus_handle: cx.focus_handle(),
             project_identity: None,
             nav_history: None,
+            remote_workspace: None,
         }
     }
 
@@ -103,6 +106,17 @@ impl Item for InvalidItemView {
             .map(|(_, project_path)| project_path.clone())
     }
 
+    fn added_to_workspace(
+        &mut self,
+        workspace: &mut Workspace,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_local && workspace.project().read(cx).is_via_remote_server() {
+            self.remote_workspace = Some(workspace.weak_handle());
+        }
+    }
+
     fn set_nav_history(&mut self, history: ItemNavHistory, _: &mut Window, _: &mut Context<Self>) {
         self.nav_history = Some(history);
     }
@@ -127,6 +141,11 @@ impl Focusable for InvalidItemView {
 impl Render for InvalidItemView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let abs_path = self.abs_path.clone();
+        let remote_open = self
+            .remote_workspace
+            .clone()
+            .zip(self.project_identity.as_ref().map(|(_, path)| path.clone()));
+        let can_open = self.is_local || remote_open.is_some();
         v_flex()
             .size_full()
             .track_focus(&self.focus_handle(cx))
@@ -145,12 +164,28 @@ impl Render for InvalidItemView {
                                 .justify_center()
                                 .child(Label::new(self.error.clone()).size(LabelSize::Small)),
                         )
-                        .when(self.is_local, |contents| {
+                        .when(can_open, |contents| {
                             contents.child(
                                 h_flex().justify_center().child(
                                     Button::new("open-with-system", "Open in Default App")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_with_system(&abs_path);
+                                        .on_click(move |_, window, cx| {
+                                            let Some((workspace, project_path)) = &remote_open
+                                            else {
+                                                cx.open_with_system(&abs_path);
+                                                return;
+                                            };
+                                            let project_path = project_path.clone();
+                                            if let Ok(task) =
+                                                workspace.update(cx, |workspace, cx| {
+                                                    workspace.open_in_default_app(project_path, cx)
+                                                })
+                                            {
+                                                task.detach_and_notify_err(
+                                                    workspace.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         })
                                         .style(ButtonStyle::Outlined)
                                         .key_binding(KeyBinding::for_action(&OpenWithSystem, cx)),

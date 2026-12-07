@@ -8,6 +8,7 @@ mod multi_workspace;
 #[cfg(test)]
 mod multi_workspace_tests;
 pub mod notifications;
+mod open_in_default_app;
 pub mod pane;
 pub mod pane_group;
 pub mod path_list {
