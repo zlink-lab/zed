@@ -77,8 +77,11 @@ const MAX_SEND_TEXT_BYTES: usize = 32 * 1024;
 
 mod disk_project;
 mod remote_files;
+mod request_records;
 mod uploads;
 mod workspaces;
+
+use request_records::RequestRecords;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,18 +102,18 @@ struct ProbeState {
     permissions: Cell<ProbePermissions>,
     instance_id: String,
     epoch: String,
-    submissions: RefCell<HashMap<String, SubmissionRecord>>,
-    creations: RefCell<HashMap<String, CreationRecord>>,
+    submissions: RefCell<RequestRecords<SubmissionRecord>>,
+    creations: RefCell<RequestRecords<CreationRecord>>,
     exposed_threads: RefCell<HashSet<String>>,
     /// Thread id → the `AcpThread` entity its events are read from.
     subscriptions: RefCell<HashMap<String, (EntityId, Subscription)>>,
     events: RefCell<HashMap<String, ThreadEvents>>,
     diffs: RefCell<HashMap<String, DiffRecord>>,
     searches: RefCell<HashMap<String, SearchRecord>>,
-    change_operations: RefCell<HashMap<String, ChangeOperationRecord>>,
-    terminal_operations: RefCell<HashMap<String, String>>,
-    terminal_creations: RefCell<HashMap<String, (String, Value)>>,
-    clipboard_operations: RefCell<HashMap<String, String>>,
+    change_operations: RefCell<RequestRecords<ChangeOperationRecord>>,
+    terminal_operations: RefCell<RequestRecords<String>>,
+    terminal_creations: RefCell<RequestRecords<(String, Value)>>,
+    clipboard_operations: RefCell<RequestRecords<String>>,
     /// Keyed by agent id and rate limit type; outlives the threads that reported them.
     rate_limits: RefCell<HashMap<(String, String), RateLimitRecord>>,
     workspaces: workspaces::WorkspaceState,
@@ -524,17 +527,17 @@ pub fn init(cx: &mut App) {
                 permissions: Cell::new(permissions),
                 instance_id: uuid::Uuid::new_v4().to_string(),
                 epoch: uuid::Uuid::new_v4().to_string(),
-                submissions: RefCell::new(HashMap::new()),
-                creations: RefCell::new(HashMap::new()),
+                submissions: RefCell::default(),
+                creations: RefCell::default(),
                 exposed_threads: RefCell::new(HashSet::new()),
                 subscriptions: RefCell::new(HashMap::new()),
                 events: RefCell::new(HashMap::new()),
                 diffs: RefCell::new(HashMap::new()),
                 searches: RefCell::new(HashMap::new()),
-                change_operations: RefCell::new(HashMap::new()),
-                terminal_operations: RefCell::new(HashMap::new()),
-                terminal_creations: RefCell::new(HashMap::new()),
-                clipboard_operations: RefCell::new(HashMap::new()),
+                change_operations: RefCell::default(),
+                terminal_operations: RefCell::default(),
+                terminal_creations: RefCell::default(),
+                clipboard_operations: RefCell::default(),
                 rate_limits: RefCell::new(HashMap::new()),
                 workspaces: Default::default(),
                 uploads: Default::default(),
@@ -1743,9 +1746,6 @@ fn create_thread(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
             }
             return creation_result(&request.request_id, previous);
         }
-        if creations.len() >= 64 {
-            return error(&request.request_id, "RATE_LIMITED");
-        }
     }
 
     let matching_workspaces = workspace::AppState::global(cx)
@@ -2562,9 +2562,6 @@ fn rewind_image_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App
         }
         return change_operation_result(&request.request_id, &operation.state);
     }
-    if state.change_operations.borrow().len() >= 128 {
-        return error(&request.request_id, "RATE_LIMITED");
-    }
     if thread.read(cx).status() != ThreadStatus::Idle {
         return error(&request.request_id, "THREAD_BUSY");
     }
@@ -2654,9 +2651,6 @@ fn rewind_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> V
             return error(&request.request_id, "REQUEST_CONFLICT");
         }
         return change_operation_result(&request.request_id, &operation.state);
-    }
-    if state.change_operations.borrow().len() >= 128 {
-        return error(&request.request_id, "RATE_LIMITED");
     }
     if thread.read(cx).status() != ThreadStatus::Idle {
         return error(&request.request_id, "THREAD_BUSY");
@@ -3770,9 +3764,6 @@ fn edit_review_response(request: &ProbeRequest, state: &ProbeState, cx: &mut App
         }
         return change_operation_result(&request.request_id, &operation.state);
     }
-    if state.change_operations.borrow().len() >= 128 {
-        return error(&request.request_id, "RATE_LIMITED");
-    }
     let Some(expected_sequence) = request
         .params
         .get("expected_last_sequence")
@@ -3828,10 +3819,11 @@ fn edit_review_response(request: &ProbeRequest, state: &ProbeState, cx: &mut App
         })
         .detach();
     }
-    change_operation_result(
-        &request.request_id,
-        &state.change_operations.borrow()[&request.request_id].state,
-    )
+    let operations = state.change_operations.borrow();
+    let operation_state = operations
+        .get(&request.request_id)
+        .map_or(&ChangeOperationState::Running, |operation| &operation.state);
+    change_operation_result(&request.request_id, operation_state)
 }
 
 fn exposed_thread_for_request(
@@ -4470,8 +4462,16 @@ fn project_search(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> V
             ),
         };
     }
-    if state.searches.borrow().len() >= 32 {
-        return error(&request.request_id, "RATE_LIMITED");
+    {
+        // A result is dropped when the client fetches it. One nobody came back for must not
+        // count against the limit, which is meant for searches still running.
+        let mut searches = state.searches.borrow_mut();
+        if searches.len() >= 32 {
+            searches.retain(|_, record| matches!(record, SearchRecord::Loading));
+        }
+        if searches.len() >= 32 {
+            return error(&request.request_id, "RATE_LIMITED");
+        }
     }
     let query = query.to_string();
     let task = match source {
@@ -4735,9 +4735,6 @@ fn change_stage(request: &ProbeRequest, state: &ProbeState, stage: bool, cx: &mu
         }
         return change_operation_result(&request.request_id, &operation.state);
     }
-    if state.change_operations.borrow().len() >= 128 {
-        return error(&request.request_id, "RATE_LIMITED");
-    }
     let Some(expected_revision) = request.params.get("revision").and_then(Value::as_str) else {
         return error(&request.request_id, "INVALID_REQUEST");
     };
@@ -4977,9 +4974,6 @@ fn send_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Val
             previous.outcome,
             previous.queue_entry_id,
         );
-    }
-    if submissions.len() >= 256 {
-        return error(&request.request_id, "RATE_LIMITED");
     }
     drop(submissions);
 
@@ -5307,9 +5301,6 @@ fn terminal_create(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> 
             error(&request.request_id, "REQUEST_ID_CONFLICT")
         };
     }
-    if state.terminal_creations.borrow().len() >= 256 {
-        return error(&request.request_id, "RATE_LIMITED");
-    }
     let Some(workspace) = loaded_project_workspaces(&state.project_root, cx)
         .into_iter()
         .next()
@@ -5464,9 +5455,6 @@ fn remote_clipboard(request: &ProbeRequest, state: &ProbeState, cx: &mut App) ->
         } else {
             error(&request.request_id, "REQUEST_ID_CONFLICT")
         };
-    }
-    if state.clipboard_operations.borrow().len() >= 256 {
-        return error(&request.request_id, "CLIPBOARD_WRITE_LIMIT");
     }
     cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
     state
@@ -5737,9 +5725,6 @@ fn task_run(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
             error(&request.request_id, "REQUEST_ID_CONFLICT")
         };
     }
-    if state.terminal_operations.borrow().len() >= 256 {
-        return error(&request.request_id, "RATE_LIMITED");
-    }
     let Some((workspace, source, task)) = configured_tasks(&state.project_root, cx)
         .into_iter()
         .find(|(_, _, task)| task.id.0 == task_id)
@@ -5816,9 +5801,6 @@ fn debugger_launch(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> 
         } else {
             error(&request.request_id, "REQUEST_ID_CONFLICT")
         };
-    }
-    if state.terminal_operations.borrow().len() >= 256 {
-        return error(&request.request_id, "RATE_LIMITED");
     }
     let Some((workspace, source, scenario, context)) =
         configured_debug_scenarios(&state.project_root, cx)
@@ -5961,9 +5943,6 @@ fn debugger_control(request: &ProbeRequest, state: &ProbeState, cx: &mut App) ->
         } else {
             error(&request.request_id, "REQUEST_ID_CONFLICT")
         };
-    }
-    if state.terminal_operations.borrow().len() >= 256 {
-        return error(&request.request_id, "RATE_LIMITED");
     }
     let debug_session = loaded_debug_panels(&state.project_root, cx)
         .into_iter()
