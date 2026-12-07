@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use futures::StreamExt as _;
 use gpui::{AnyWindowHandle, WindowHandle};
 use remote::{RemoteConnectionOptions, SshConnectionOptions};
-use workspace::{MultiWorkspace, OpenMode, PathList, ProjectGroupKey, Workspace};
+use workspace::{MultiWorkspace, OpenMode, PathList, ProjectGroupKey, RemovalIntent, Workspace};
 
 use super::*;
 use crate::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
@@ -13,6 +13,10 @@ const MIN_THREADS_PER_PROJECT: usize = 5;
 // Keeps `workspace.list` well below the gateway's response limit.
 const THREAD_BUDGET: usize = 3000;
 const MAX_DIRECTORY_ENTRIES: usize = 2000;
+/// How long `workspace.close` waits after the removal before returning freed heap memory to
+/// the system: the project, its worktrees and agent connections are released over the next
+/// effect cycles and their background tasks.
+const RELEASE_MEMORY_DELAY: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct WorkspaceState {
@@ -22,6 +26,30 @@ pub(super) struct WorkspaceState {
     added_hosts: RefCell<Vec<SshConnectionOptions>>,
     browse_projects: RefCell<HashMap<String, BrowseConnection>>,
     directories: RefCell<HashMap<(String, String), DirectoryRecord>>,
+    /// Workspaces held by the windows, by entity: when the bridge first saw each one and when
+    /// it was last displayed. Zed itself keeps only the order of activations, not their time.
+    seen: RefCell<HashMap<EntityId, SeenWorkspace>>,
+}
+
+#[derive(Clone, Copy)]
+struct SeenWorkspace {
+    /// Unix seconds.
+    first_seen: u64,
+    /// Unix seconds; `None` until the workspace is displayed while the bridge looks.
+    last_displayed: Option<u64>,
+}
+
+impl SeenWorkspace {
+    fn last_activity(self) -> u64 {
+        self.last_displayed.unwrap_or(0).max(self.first_seen)
+    }
+}
+
+/// A workspace that a window holds for a `workspace.list` project.
+struct LoadedWorkspace {
+    workspace: Entity<Workspace>,
+    /// The window shows this workspace right now.
+    displayed: bool,
 }
 
 enum BrowseConnection {
@@ -52,6 +80,8 @@ struct ProjectRecord {
     /// The connection modal of a reconnect is up over the dead project.
     reconnecting: bool,
     threads: Vec<ThreadMetadata>,
+    /// Every workspace that holds this project, live or with its connection lost.
+    loaded: Vec<LoadedWorkspace>,
 }
 
 pub(super) fn host_id(options: Option<&RemoteConnectionOptions>) -> String {
@@ -217,6 +247,7 @@ fn collect_hosts(state: &WorkspaceState, cx: &App) -> Vec<HostRecord> {
                     .or_default();
             }
         }
+        let displayed_workspace = multi_workspace.workspace().clone();
         for workspace in multi_workspace.workspaces() {
             let project = workspace.read(cx).project().read(cx);
             let key = project.project_group_key(cx);
@@ -253,6 +284,10 @@ fn collect_hosts(state: &WorkspaceState, cx: &App) -> Vec<HostRecord> {
                         .read(cx)
                         .active_modal::<recent_projects::RemoteConnectionModal>(cx)
                         .is_some();
+                record.loaded.push(LoadedWorkspace {
+                    workspace: workspace.clone(),
+                    displayed: *workspace == displayed_workspace,
+                });
             }
         }
     }
@@ -327,6 +362,7 @@ fn host_value(
                 })
                 .collect::<Vec<_>>();
             let name = workspace_label(paths);
+            let is_loaded = !project.loaded.is_empty();
             let value = json!({
                 "project_id": id,
                 "host_id": host.id,
@@ -338,6 +374,13 @@ fn host_value(
                 "opening": state.opening.borrow().contains(&id)
                     || (project.reconnecting && !project.open),
                 "error": state.open_errors.borrow().get(&id),
+                // A window holds the project (live or disconnected); `workspace.close` unloads it.
+                "loaded": is_loaded,
+                "displayed": project.loaded.iter().any(|loaded| loaded.displayed),
+                "idle_seconds": is_loaded
+                    .then(|| project_idle_seconds(project, state, unix_now()))
+                    .flatten(),
+                "busy": is_loaded.then(|| project_busy(project, &id, state, cx)).flatten(),
                 "threads": threads,
             });
             (project.open, updated_at, value)
@@ -440,6 +483,291 @@ pub(super) fn workspace_list(request: &ProbeRequest, state: &ProbeState, cx: &mu
         .map(|host| host_value(host, &state.workspaces, &loaded, thread_limit, cx))
         .collect::<Vec<_>>();
     success(&request.request_id, json!({ "hosts": hosts }))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Notes which workspace each window displays now. Runs before every bridge request; the
+/// gateway polls every second or two, so "last displayed" is that fresh.
+pub(super) fn note_workspaces(state: &WorkspaceState, cx: &App) {
+    let now = unix_now();
+    let mut seen = state.seen.borrow_mut();
+    let mut present = HashSet::new();
+    for window in multi_workspace_windows(cx) {
+        let Ok(multi_workspace) = window.read(cx) else {
+            continue;
+        };
+        let displayed = multi_workspace.workspace().entity_id();
+        for workspace in multi_workspace.workspaces() {
+            let id = workspace.entity_id();
+            present.insert(id);
+            let record = seen.entry(id).or_insert(SeenWorkspace {
+                first_seen: now,
+                last_displayed: None,
+            });
+            if id == displayed {
+                record.last_displayed = Some(now);
+            }
+        }
+    }
+    seen.retain(|id, _| present.contains(id));
+}
+
+/// Seconds since anything happened in a loaded project: one of its workspaces was opened or
+/// displayed, or one of its threads was updated. `None` before the bridge has seen it.
+fn project_idle_seconds(project: &ProjectRecord, state: &WorkspaceState, now: u64) -> Option<u64> {
+    let seen = state.seen.borrow();
+    let workspace_activity = project
+        .loaded
+        .iter()
+        .map(|loaded| {
+            seen.get(&loaded.workspace.entity_id())
+                .map(|seen| seen.last_activity())
+        })
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()?;
+    let thread_activity = project
+        .threads
+        .iter()
+        .map(|thread| u64::try_from(thread.updated_at.timestamp()).unwrap_or(0))
+        .max()
+        .unwrap_or(0);
+    Some(now.saturating_sub(workspace_activity.max(thread_activity)))
+}
+
+/// Why a loaded project must stay loaded right now. `None` means unloading it stops nothing
+/// that runs and asks the user nothing.
+fn project_busy(
+    project: &ProjectRecord,
+    project_id: &str,
+    state: &WorkspaceState,
+    cx: &App,
+) -> Option<&'static str> {
+    if project.loaded.iter().any(|loaded| loaded.displayed) {
+        return Some("displayed");
+    }
+    if state.opening.borrow().contains(project_id) || project.reconnecting {
+        return Some("opening");
+    }
+    project
+        .loaded
+        .iter()
+        .find_map(|loaded| workspace_busy(&loaded.workspace, cx))
+}
+
+fn workspace_busy(workspace: &Entity<Workspace>, cx: &App) -> Option<&'static str> {
+    let workspace = workspace.read(cx);
+    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+        for conversation in panel.read(cx).conversation_views() {
+            let Some(connected) = conversation.read(cx).as_connected() else {
+                continue;
+            };
+            // The root thread and its subagents.
+            for view in connected.threads.values() {
+                let view = view.read(cx);
+                let thread = view.thread.read(cx);
+                if thread.status() != ThreadStatus::Idle {
+                    return Some("thread_running");
+                }
+                if view.has_queued_messages() {
+                    return Some("thread_queued");
+                }
+                if thread_waits_for_user(thread) {
+                    return Some("waiting_approval");
+                }
+            }
+        }
+    }
+    let is_remote = workspace.project().read(cx).is_via_remote_server();
+    for terminal in workspace_terminal_views(workspace, cx) {
+        if terminal_busy(&terminal, is_remote, cx) {
+            return Some("terminal_running");
+        }
+    }
+    if workspace
+        .items(cx)
+        .any(|item| item.downcast::<TerminalView>().is_none() && item.is_dirty(cx))
+    {
+        return Some("unsaved");
+    }
+    None
+}
+
+fn thread_waits_for_user(thread: &AcpThread) -> bool {
+    thread.entries().iter().any(|entry| match entry {
+        AgentThreadEntry::ToolCall(tool) => {
+            matches!(tool.status(), ToolCallStatus::WaitingForConfirmation)
+        }
+        AgentThreadEntry::Elicitation(id) => {
+            thread.elicitation(id).is_some_and(|(_, elicitation)| {
+                matches!(
+                    elicitation.status,
+                    acp_thread::ElicitationStatus::Pending { .. }
+                )
+            })
+        }
+        _ => false,
+    })
+}
+
+fn workspace_terminal_views(workspace: &Workspace, cx: &App) -> Vec<Entity<TerminalView>> {
+    let mut panes = workspace.panes().to_vec();
+    if let Some(panel) = workspace.panel::<TerminalPanel>(cx) {
+        panes.extend(panel.read(cx).panes().into_iter().cloned());
+    }
+    panes
+        .iter()
+        .flat_map(|pane| {
+            pane.read(cx)
+                .items()
+                .filter_map(|item| item.downcast::<TerminalView>())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A running task, or a shell with something started in it. The processes of a remote
+/// shell are not visible from here, so a remote shell always counts.
+fn terminal_busy(view: &Entity<TerminalView>, is_remote: bool, cx: &App) -> bool {
+    let terminal = view.read(cx).terminal().read(cx);
+    if let Some(task) = terminal.task() {
+        return task.status == TaskStatus::Running;
+    }
+    if is_remote {
+        return true;
+    }
+    let Some(pid) = terminal.pid() else {
+        return true;
+    };
+    let pid = pid.as_u32();
+    fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .map_or(true, |children| !children.trim().is_empty())
+}
+
+/// `workspace.close {project_id, min_idle_seconds?}`: unloads a project the way removing it
+/// from a window with "keep project" does. Its row stays in the sidebar and in
+/// `workspace.list` (`open: false`), `workspace.open` and `thread.open` load it again. The
+/// project's worktrees, language servers, context servers and agent connections go away.
+///
+/// Refuses (`closed: false` with a `reason`) while the project is displayed, opening, has a
+/// thread working or waiting for the user, a running terminal or unsaved files, and, with
+/// `min_idle_seconds`, while it was used more recently than that.
+pub(super) fn workspace_close(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
+    if !matches_instance(request, state) {
+        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
+    }
+    let Some(project_id) = request
+        .params
+        .get("project_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return error(&request.request_id, "INVALID_REQUEST");
+    };
+    let min_idle_seconds = request
+        .params
+        .get("min_idle_seconds")
+        .and_then(Value::as_u64);
+    let hosts = collect_hosts(&state.workspaces, cx);
+    let Some((name, project)) = hosts.iter().find_map(|host| {
+        host.projects
+            .iter()
+            .find(|(paths, _)| self::project_id(&host.id, paths) == project_id)
+            .map(|(paths, project)| (workspace_label(paths), project))
+    }) else {
+        return error(&request.request_id, "INVALID_REQUEST");
+    };
+    let refuse = |reason: &str, idle_seconds: Option<u64>| {
+        success(
+            &request.request_id,
+            json!({"closed": false, "reason": reason, "idle_seconds": idle_seconds}),
+        )
+    };
+    if project.loaded.is_empty() {
+        return refuse("not_loaded", None);
+    }
+    let idle_seconds = project_idle_seconds(project, &state.workspaces, unix_now());
+    if let Some(reason) = project_busy(project, project_id, &state.workspaces, cx) {
+        return refuse(reason, idle_seconds);
+    }
+    if let Some(min_idle_seconds) = min_idle_seconds
+        && idle_seconds.is_none_or(|idle| idle < min_idle_seconds)
+    {
+        return refuse("recently_used", idle_seconds);
+    }
+
+    let doomed = project
+        .loaded
+        .iter()
+        .map(|loaded| loaded.workspace.clone())
+        .collect::<Vec<_>>();
+    let mut removals = Vec::new();
+    for window in multi_workspace_windows(cx) {
+        let in_window = window
+            .read(cx)
+            .map(|multi_workspace| {
+                multi_workspace
+                    .workspaces()
+                    .filter(|workspace| doomed.contains(workspace))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if in_window.is_empty() {
+            continue;
+        }
+        if let Ok(task) = window.update(cx, |multi_workspace, window, cx| {
+            multi_workspace.remove(in_window, RemovalIntent::KeepProject, window, cx)
+        }) {
+            removals.push(task);
+        }
+    }
+    if removals.is_empty() {
+        return error(&request.request_id, "WORKSPACE_UNAVAILABLE");
+    }
+    log::info!(
+        "zedlink: unloading project {name} ({} workspace(s), idle {}s)",
+        doomed.len(),
+        idle_seconds.unwrap_or(0)
+    );
+    drop(doomed);
+    cx.spawn(async move |cx| {
+        let mut removed = false;
+        for removal in removals {
+            match removal.await {
+                Ok(done) => removed |= done,
+                Err(error) => log::warn!("zedlink: unloading project {name} failed: {error:#}"),
+            }
+        }
+        if removed {
+            cx.background_executor().timer(RELEASE_MEMORY_DELAY).await;
+            cx.background_executor()
+                .spawn(async { release_free_memory() })
+                .await;
+            log::info!("zedlink: unloaded project {name}");
+        }
+    })
+    .detach();
+    success(
+        &request.request_id,
+        json!({"closed": true, "idle_seconds": idle_seconds}),
+    )
+}
+
+/// Hands free heap pages back to the system. Zed on Linux uses the glibc allocator, which
+/// otherwise keeps (and lets swap) the memory of everything a closed project held.
+fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` only releases free memory of the allocator; it locks the arenas
+    // itself and may run on any thread.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 fn requested_paths(request: &ProbeRequest) -> Option<Vec<PathBuf>> {

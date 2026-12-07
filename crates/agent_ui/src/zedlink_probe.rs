@@ -265,6 +265,7 @@ impl ProbePermissions {
             capabilities.extend([
                 "workspace.list",
                 "workspace.open",
+                "workspace.close",
                 "thread.open",
                 "host.directory",
                 "host.add",
@@ -346,8 +347,8 @@ impl ProbePermissions {
             "thread.create" | "thread.create.options" | "thread.rename" | "thread.unexpose" => {
                 self.session_creation
             }
-            "workspace.list" | "workspace.open" | "thread.open" | "host.directory" | "host.add"
-            | "instance.quit" => self.workspace_control,
+            "workspace.list" | "workspace.open" | "workspace.close" | "thread.open"
+            | "host.directory" | "host.add" | "instance.quit" => self.workspace_control,
             "thread.rewind_image"
             | "thread.rewind"
             | "project.upload.begin"
@@ -1242,6 +1243,7 @@ enum ProbeResponse {
 
 /// Requests that wait on I/O resolve on their own task, so they don't hold up the others.
 fn dispatch_request(request: ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> ProbeResponse {
+    workspaces::note_workspaces(&state.workspaces, cx);
     if request.method == "project.upload.commit"
         && state
             .permissions
@@ -1396,6 +1398,7 @@ fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
         "agent.limits" => agent_limits(&request, state, cx),
         "workspace.list" => workspaces::workspace_list(&request, state, cx),
         "workspace.open" => workspaces::workspace_open(&request, state, cx),
+        "workspace.close" => workspaces::workspace_close(&request, state, cx),
         "thread.open" => workspaces::thread_open(&request, state, cx),
         "host.directory" => workspaces::host_directory(&request, state, cx),
         "host.add" => workspaces::host_add(&request, state, cx),
