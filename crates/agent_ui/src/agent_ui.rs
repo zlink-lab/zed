@@ -38,6 +38,8 @@ pub mod threads_archive_view;
 mod ui;
 mod unicode_confusables;
 #[cfg(unix)]
+mod zedlink_autopilot;
+#[cfg(unix)]
 mod zedlink_probe;
 pub mod zedlink_read_marks;
 

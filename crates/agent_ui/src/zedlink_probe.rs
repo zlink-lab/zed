@@ -552,6 +552,7 @@ pub fn init(cx: &mut App) {
         return;
     };
     let state = Rc::new(state);
+    crate::zedlink_autopilot::register(&directory, cx);
 
     cx.observe_global::<SettingsStore>({
         let state = state.clone();
@@ -660,6 +661,14 @@ pub(crate) fn toggle_thread_exposure(thread: &Entity<AcpThread>, cx: &mut App) -
         expose_thread(&state, thread, cx);
         Some(true)
     }
+}
+
+/// Whether the gateway can reach this thread, and so deliver anything scheduled for it.
+pub(crate) fn is_thread_exposed(thread_id: &str, cx: &App) -> bool {
+    cx.try_global::<ProbeGlobal>().is_some_and(|probe| {
+        probe.0.permissions.get().expose_all_threads
+            || probe.0.exposed_threads.borrow().contains(thread_id)
+    })
 }
 
 fn expose_all_threads_if_enabled(state: &Rc<ProbeState>, cx: &mut App) {

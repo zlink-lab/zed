@@ -816,6 +816,7 @@ pub struct ThreadView {
     dismissed_skill_loading_issues: HashSet<SkillLoadingIssue>,
     pub(crate) thread_search_bar: Option<Entity<super::thread_search_bar::ThreadSearchBar>>,
     pub(crate) thread_search_visible: bool,
+    zedlink_autopilot: Option<Entity<crate::zedlink_autopilot::AutopilotControl>>,
 }
 impl Focusable for ThreadView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -1340,7 +1341,22 @@ impl ThreadView {
             dismissed_skill_loading_issues: HashSet::default(),
             thread_search_bar: None,
             thread_search_visible: false,
+            zedlink_autopilot: None,
         };
+        if this.parent_session_id.is_none() {
+            this.zedlink_autopilot = crate::zedlink_autopilot::AutopilotControl::new(
+                &this.thread,
+                this.agent_id.to_string(),
+                this.message_editor.clone(),
+                this.workspace.clone(),
+                cx,
+            );
+        }
+        if let Some(control) = &this.zedlink_autopilot {
+            // The status line above the composer is drawn by this view.
+            this._subscriptions
+                .push(cx.observe(control, |_, _, cx| cx.notify()));
+        }
 
         this.sync_reported_activity(cx);
         this.sync_generating_indicator(cx);
@@ -6044,6 +6060,7 @@ impl ThreadView {
                                             .children(self.mode_selector.clone())
                                             .children(self.model_selector.clone()),
                                     })
+                                    .children(self.zedlink_autopilot.clone())
                                     .child(self.render_send_button(cx)),
                             ),
                     ),
@@ -14650,6 +14667,11 @@ impl Render for ThreadView {
             )
             .children(self.render_token_limit_callout(cx))
             .children(self.render_request_elicitations(cx))
+            .children(
+                self.zedlink_autopilot
+                    .as_ref()
+                    .and_then(|control| control.read(cx).render_strip(cx)),
+            )
             .child(self.render_message_editor(window, cx))
     }
 }
