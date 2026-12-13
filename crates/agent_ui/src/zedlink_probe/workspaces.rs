@@ -461,6 +461,24 @@ pub(super) fn resolve_project_id(
     Ok(ProjectLocation::ClosedLocal(root))
 }
 
+/// Canonical folders of the local projects whose files a phone may read by absolute path from
+/// another project's thread: the ones a window has open when the settings expose every
+/// project, those no window holds only with workspace control, the setting that lists them.
+pub(super) fn other_local_roots(state: &ProbeState, cx: &App) -> Vec<PathBuf> {
+    let permissions = state.permissions.get();
+    if !permissions.all_projects && !permissions.workspace_control {
+        return Vec::new();
+    }
+    collect_hosts(&state.workspaces, cx)
+        .into_iter()
+        .filter(|host| host.options.is_none())
+        .flat_map(|host| host.projects)
+        .filter(|(_, project)| project.open || permissions.workspace_control)
+        .flat_map(|(paths, _)| paths)
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect()
+}
+
 fn probe_state(cx: &App) -> Option<Rc<ProbeState>> {
     cx.try_global::<ProbeGlobal>()
         .map(|global| global.0.clone())

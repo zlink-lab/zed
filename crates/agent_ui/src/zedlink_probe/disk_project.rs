@@ -175,6 +175,27 @@ pub(super) fn disk_file(
     Ok(candidate)
 }
 
+/// A file named by absolute path that lies outside the folder of the project a request is
+/// about. It is served only when, with every symlink resolved, it sits below one of `roots`
+/// (canonical folders) and the visibility rules allow its path below the deepest such folder.
+pub(super) fn outside_file(
+    path: &str,
+    roots: &[PathBuf],
+    settings: &WorktreeSettings,
+) -> std::result::Result<PathBuf, &'static str> {
+    if path.len() > 1024 || !Path::new(path).is_absolute() {
+        return Err("INVALID_REQUEST");
+    }
+    let candidate = fs::canonicalize(path).map_err(|_| "FILE_UNAVAILABLE")?;
+    let root = roots
+        .iter()
+        .filter(|root| candidate.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .ok_or("FILE_UNAVAILABLE")?;
+    let relative = unix_relative(root, &candidate).ok_or("FILE_UNAVAILABLE")?;
+    disk_file(root, &relative, settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +357,166 @@ mod tests {
         assert_eq!(
             disk_file(&root, "linked/secret.txt", &settings()),
             Err("FILE_UNAVAILABLE")
+        );
+    }
+
+    fn absolute(root: &Path, path: &str) -> String {
+        root.join(path).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn outside_files_follow_the_listing_rules_of_their_folder() {
+        let (_directory, root) = project();
+        fs::write(root.join("build/shot.png"), "png").expect("write file");
+        let roots = [root.clone()];
+        for path in [
+            "src/nested/lib.rs",
+            "README.md",
+            "build/shot.png",
+            "debug.log",
+        ] {
+            assert_eq!(
+                outside_file(&absolute(&root, path), &roots, &settings()),
+                Ok(root.join(path)),
+                "{path}"
+            );
+        }
+        for path in [
+            ".env",
+            ".gitignore",
+            "server.crt",
+            "secret.pem",
+            "node_modules/package/index.js",
+            "src",
+            "missing.rs",
+        ] {
+            assert_eq!(
+                outside_file(&absolute(&root, path), &roots, &settings()),
+                Err("FILE_UNAVAILABLE"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn outside_files_must_be_absolute_and_below_an_allowed_folder() {
+        let (_directory, root) = project();
+        let (_other_directory, other) = project();
+        let roots = [root.clone()];
+        assert_eq!(
+            outside_file("src/main.rs", &roots, &settings()),
+            Err("INVALID_REQUEST")
+        );
+        assert_eq!(
+            outside_file(&"/a".repeat(600), &roots, &settings()),
+            Err("INVALID_REQUEST")
+        );
+        assert_eq!(
+            outside_file(&absolute(&other, "src/main.rs"), &roots, &settings()),
+            Err("FILE_UNAVAILABLE")
+        );
+        assert_eq!(
+            outside_file(&absolute(&other, "src/main.rs"), &[], &settings()),
+            Err("FILE_UNAVAILABLE")
+        );
+        assert_eq!(
+            outside_file(
+                &absolute(&other, "src/main.rs"),
+                &[root.clone(), other.clone()],
+                &settings()
+            ),
+            Ok(other.join("src/main.rs"))
+        );
+        assert_eq!(
+            outside_file(
+                &absolute(&root, "../../../../../../etc/passwd"),
+                &roots,
+                &settings()
+            ),
+            Err("FILE_UNAVAILABLE")
+        );
+    }
+
+    #[test]
+    fn outside_files_cannot_climb_back_into_hidden_files() {
+        let (_directory, root) = project();
+        let roots = [root.clone()];
+        assert_eq!(
+            outside_file(&absolute(&root, "src/../.env"), &roots, &settings()),
+            Err("FILE_UNAVAILABLE")
+        );
+        assert_eq!(
+            outside_file(&absolute(&root, "src/./main.rs"), &roots, &settings()),
+            Ok(root.join("src/main.rs"))
+        );
+    }
+
+    #[test]
+    fn a_folder_that_contains_another_allowed_folder_uses_the_deepest_one() {
+        let (_directory, root) = project();
+        fs::create_dir_all(root.join("src/.hidden")).expect("create directory");
+        fs::write(root.join("src/.hidden/notes.txt"), "notes").expect("write file");
+        let inner = root.join("src/.hidden");
+        assert_eq!(
+            outside_file(
+                &absolute(&root, "src/.hidden/notes.txt"),
+                &[root.clone()],
+                &settings()
+            ),
+            Err("FILE_UNAVAILABLE")
+        );
+        assert_eq!(
+            outside_file(
+                &absolute(&root, "src/.hidden/notes.txt"),
+                &[root.clone(), inner.clone()],
+                &settings()
+            ),
+            Ok(inner.join("notes.txt"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_files_are_judged_by_where_their_symlinks_lead() {
+        let (_directory, root) = project();
+        let elsewhere = tempfile::tempdir().expect("temporary directory");
+        let elsewhere = fs::canonicalize(elsewhere.path()).expect("canonical folder");
+        fs::write(elsewhere.join("note.txt"), "note").expect("write file");
+        let link = |target: PathBuf, name: &str| {
+            let link = root.join(name);
+            std::os::unix::fs::symlink(target, &link).expect("symlink");
+            absolute(&root, name)
+        };
+        let roots = [root.clone()];
+        assert_eq!(
+            outside_file(
+                &link(elsewhere.join("note.txt"), "to-note.txt"),
+                &roots,
+                &settings()
+            ),
+            Err("FILE_UNAVAILABLE")
+        );
+        assert_eq!(
+            outside_file(&link(elsewhere.clone(), "to-folder"), &roots, &settings()),
+            Err("FILE_UNAVAILABLE")
+        );
+        assert_eq!(
+            outside_file(&link(root.join(".env"), "to-env"), &roots, &settings()),
+            Err("FILE_UNAVAILABLE")
+        );
+        assert_eq!(
+            outside_file(
+                &link(root.join("src/main.rs"), "to-main"),
+                &roots,
+                &settings()
+            ),
+            Ok(root.join("src/main.rs"))
+        );
+        std::os::unix::fs::symlink(root.join("README.md"), elsewhere.join("readme-link"))
+            .expect("symlink");
+        assert_eq!(
+            outside_file(&absolute(&elsewhere, "readme-link"), &roots, &settings()),
+            Ok(root.join("README.md"))
         );
     }
 }

@@ -4239,21 +4239,49 @@ fn read_project_chunk(
     Ok((bytes, size))
 }
 
+/// Where a file a request names is: below the project folder (project-relative path), or
+/// elsewhere on this machine (canonical absolute path).
+enum ProjectPath<'a> {
+    Inside(&'a str),
+    Outside(PathBuf),
+}
+
+/// Folders besides the project's own whose files a phone may read by absolute path.
+const SHARED_FOLDERS: &[&str] = &["/tmp"];
+
 /// Chat messages name files by absolute path; the listing rules work on project-relative ones.
+/// A file outside the project folder is served from this machine only, never for a remote
+/// project, whose absolute paths name files on another machine.
 fn project_relative_path<'a>(
     path: &'a str,
     request: &ProbeRequest,
     state: &ProbeState,
     cx: &App,
-) -> std::result::Result<&'a str, &'static str> {
+) -> std::result::Result<ProjectPath<'a>, &'static str> {
     if !Path::new(path).is_absolute() {
-        return Ok(path);
+        return Ok(ProjectPath::Inside(path));
     }
-    let root = match project_source(request, state, cx)? {
-        ProjectSource::Disk { root } => root,
-        ProjectSource::Worktree { worktree, .. } => worktree.read(cx).abs_path().to_path_buf(),
+    let (root, local_root) = match project_source(request, state, cx)? {
+        ProjectSource::Disk { root } => (root.clone(), Some(root)),
+        ProjectSource::Worktree {
+            worktree,
+            local_root,
+            ..
+        } => (worktree.read(cx).abs_path().to_path_buf(), local_root),
     };
-    strip_project_root(path, &root).ok_or("FILE_UNAVAILABLE")
+    if let Some(relative) = strip_project_root(path, &root) {
+        return Ok(ProjectPath::Inside(relative));
+    }
+    let local_root = local_root.ok_or("FILE_UNAVAILABLE")?;
+    let mut roots = vec![local_root];
+    roots.extend(
+        SHARED_FOLDERS
+            .iter()
+            .filter_map(|folder| fs::canonicalize(folder).ok()),
+    );
+    roots.extend(workspaces::other_local_roots(state, cx));
+    disk_project::outside_file(path, &roots, WorktreeSettings::get_global(cx))
+        .map(ProjectPath::Outside)
 }
 
 fn strip_project_root<'a>(path: &'a str, root: &Path) -> Option<&'a str> {
@@ -4267,8 +4295,10 @@ fn strip_project_root<'a>(path: &'a str, root: &Path) -> Option<&'a str> {
 /// A validated `project.file` request.
 struct FileRequest {
     request_id: String,
-    /// Relative to the project root.
+    /// Relative to the project root, or as named (absolute) for a file outside it.
     path: String,
+    /// The readable file on this machine, for a file outside the project folder.
+    outside: Option<PathBuf>,
     /// Set for binary reads (`encoding: "base64"`): where the requested chunk starts. Text
     /// previews have none.
     offset: Option<u64>,
@@ -4294,9 +4324,14 @@ fn file_request(
         }
         Some(_) => return Err("INVALID_REQUEST"),
     };
+    let (path, outside) = match project_relative_path(path, request, state, cx)? {
+        ProjectPath::Inside(relative) => (relative.to_string(), None),
+        ProjectPath::Outside(local) => (path.to_string(), Some(local)),
+    };
     Ok(FileRequest {
         request_id: request.request_id.clone(),
-        path: project_relative_path(path, request, state, cx)?.to_string(),
+        path,
+        outside,
         offset,
     })
 }
@@ -4308,6 +4343,9 @@ fn project_file(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Pro
         Ok(file) => file,
         Err(code) => return failed(code),
     };
+    if let Some(local) = &file.outside {
+        return ProbeResponse::Ready(file_reply(&file, local));
+    }
     match project_source(request, state, cx) {
         Ok(ProjectSource::Worktree {
             project,
@@ -6403,6 +6441,31 @@ mod tests {
         assert_eq!(strip_project_root("/work/project", root), None);
         assert_eq!(strip_project_root("/work/project-other/a.png", root), None);
         assert_eq!(strip_project_root("/etc/passwd", root), None);
+    }
+
+    #[test]
+    fn a_file_outside_the_project_is_answered_under_the_name_it_was_asked_by() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let local = fs::canonicalize(directory.path())
+            .expect("canonical folder")
+            .join("shot.png");
+        fs::write(&local, "png").expect("write file");
+        let file = FileRequest {
+            request_id: "request-1".to_string(),
+            path: "/tmp/shot.png".to_string(),
+            outside: Some(local.clone()),
+            offset: Some(0),
+        };
+        let reply = file_reply(&file, &local);
+        assert_eq!(reply["result"]["path"], "/tmp/shot.png");
+        assert_eq!(reply["result"]["data"], STANDARD.encode("png"));
+        assert_eq!(reply["result"]["eof"], true);
+
+        fs::File::create(&local)
+            .expect("create file")
+            .set_len(MAX_BINARY_FILE_BYTES + 1)
+            .expect("grow file");
+        assert_eq!(file_reply(&file, &local)["error"]["code"], "FILE_TOO_LARGE");
     }
 
     fn record(agent_id: &str, rate_limit_type: Option<&str>, observed_ms: u64) -> RateLimitRecord {
