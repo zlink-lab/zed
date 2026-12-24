@@ -1454,7 +1454,7 @@ impl ThreadView {
                 self.run_local_command(*command, window, cx);
             }
             MessageEditorEvent::InputAttempted { .. } => {}
-            MessageEditorEvent::Edited => {}
+            MessageEditorEvent::Edited => cx.notify(),
         }
     }
 
@@ -6092,8 +6092,7 @@ impl ThreadView {
         let can_queue = !self.is_loading_contents
             && !composer_is_read_only
             && self.thread.read(cx).status() == ThreadStatus::Generating
-            && self.as_native_thread(cx).is_none()
-            && !self.message_editor.read(cx).is_empty(cx);
+            && self.as_native_thread(cx).is_none();
         let discard_draft_button = composer_is_read_only.then(|| {
             div()
                 .debug_selector(|| "discard-protected-draft".into())
