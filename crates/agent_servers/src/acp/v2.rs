@@ -1,15 +1,16 @@
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions,
     ContextServerConfiguration, ForegroundWork, PendingSessionUpdates, ReadOnlyConfigOptions,
-    UnsupportedVersion, apply_v2_session_notification, close_undelivered_session,
-    drain_foreground_queue, enqueue_notification, first_class_terminal_auth_task,
-    is_disconnect_error, is_resource_not_found, map_acp_error, mcp_configurations_for_project,
-    runtime, transport, with_v2_client_ingress, work_dirs_from_session_info,
+    SessionSteeringRequest, UnsupportedVersion, advertises_steering, apply_v2_session_notification,
+    close_undelivered_session, drain_foreground_queue, enqueue_notification,
+    first_class_terminal_auth_task, is_disconnect_error, is_resource_not_found, map_acp_error,
+    mcp_configurations_for_project, runtime, steering_outcome, transport, with_v2_client_ingress,
+    work_dirs_from_session_info,
 };
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
     AgentSessionListRequest, AgentSessionListResponse, ElicitationStore, ProtocolErrorInfo,
-    ReceiptSessionSubmissions, ReceiptSubmission, SubmissionDisconnected,
+    ReceiptSessionSubmissions, ReceiptSubmission, SteerOutcome, SubmissionDisconnected,
 };
 use action_log::ActionLog;
 use agent_client_protocol::{
@@ -1605,6 +1606,27 @@ impl AgentConnection for AcpV2Connection {
             .as_ref()
             .context("This agent does not advertise session support")?;
         validate_prompt_content(&session.prompt.clone().unwrap_or_default(), content)
+    }
+
+    fn supports_steering(&self) -> bool {
+        let info = &self.initialize_response.info;
+        advertises_steering(
+            self.initialize_response.meta.as_ref(),
+            Some((&info.name, &info.version)),
+        )
+    }
+
+    fn steer(&self, request: acp::PromptRequest, cx: &mut App) -> Task<Result<SteerOutcome>> {
+        if !self.supports_steering() {
+            return Task::ready(Err(anyhow!("This agent does not support steering")));
+        }
+        let request = match SessionSteeringRequest::new(request.session_id, request.prompt) {
+            Ok(request) => request,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let response = self.connection.send_request(request);
+        cx.foreground_executor()
+            .spawn(async move { steering_outcome(response.block_task().await?) })
     }
 
     fn answers_permission_requests_on_cancel(&self) -> bool {

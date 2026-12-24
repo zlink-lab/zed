@@ -399,6 +399,12 @@
     },
   },
   {
+    "context": "AgentQueueFollowUp > Editor && !showing_completions && !in_snippet",
+    "bindings": {
+      "tab": "agent::QueueFollowUp",
+    },
+  },
+  {
     "context": "AcpThread > Editor && !use_modifier_to_send",
     "use_key_equivalents": true,
     "bindings": {

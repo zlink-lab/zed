@@ -770,6 +770,7 @@ pub struct ThreadView {
     pub edits_expanded: bool,
     pub plan_expanded: bool,
     pub queue_expanded: bool,
+    steering_pending: bool,
     pub editor_expanded: bool,
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
@@ -1305,6 +1306,7 @@ impl ThreadView {
             edits_expanded: false,
             plan_expanded: false,
             queue_expanded: true,
+            steering_pending: false,
             editor_expanded: false,
             should_be_following: false,
             editing_message: None,
@@ -1436,7 +1438,7 @@ impl ThreadView {
         }
 
         match event {
-            MessageEditorEvent::Send => self.send(window, cx),
+            MessageEditorEvent::Send => self.send_or_steer(window, cx),
             MessageEditorEvent::SendImmediately => self.interrupt_and_send(window, cx),
             MessageEditorEvent::Cancel => {
                 if !self.close_thread_search(window, cx) {
@@ -2336,6 +2338,9 @@ impl ThreadView {
         let is_generating = thread.read(cx).status() == ThreadStatus::Generating;
 
         if is_editor_empty {
+            if self.steering_pending {
+                return;
+            }
             if self.message_queue.can_fast_track()
                 && let Some(id) = self.message_queue.first_id()
                 && !self.validate_queued_entry(id, cx)
@@ -2348,7 +2353,7 @@ impl ThreadView {
             return;
         }
 
-        if is_generating {
+        if is_generating || self.steering_pending {
             cx.emit(AcpThreadViewEvent::Interacted);
             self.queue_message(message_editor, window, cx);
             return;
@@ -3212,6 +3217,140 @@ impl ThreadView {
 
     // message queueing
 
+    fn can_steer_draft(&self, cx: &App) -> bool {
+        let thread = self.thread.read(cx);
+        let message_editor = self.message_editor.read(cx);
+        !self.is_subagent()
+            && thread.status() == ThreadStatus::Generating
+            && thread.connection().supports_steering()
+            && !message_editor.is_empty(cx)
+            && !message_editor.editor().read(cx).read_only(cx)
+            && !message_editor
+                .text(cx)
+                .trim_start()
+                .strip_prefix('/')
+                .is_some_and(|rest| {
+                    let command = rest.split_whitespace().next().unwrap_or_default();
+                    matches!(command, "login" | "logout")
+                        || self
+                            .session_capabilities
+                            .read()
+                            .available_commands()
+                            .iter()
+                            .any(|available| available.name() == command)
+                        || self
+                            .available_local_commands(cx)
+                            .iter()
+                            .any(|local| local.keyword() == command)
+                })
+    }
+
+    fn send_or_steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let thread = self.thread.read(cx);
+        if thread.status() == ThreadStatus::Generating
+            && thread.connection().supports_steering()
+            && self.message_editor.read(cx).is_empty(cx)
+        {
+            return;
+        }
+        if self.can_steer_draft(cx) {
+            self.steer_draft(window, cx);
+        } else {
+            self.send(window, cx);
+        }
+    }
+
+    fn steer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_loading_contents || self.steering_pending {
+            return;
+        }
+        let Some(turn_id) = self.thread.read(cx).current_turn_id() else {
+            self.send(window, cx);
+            return;
+        };
+        let message_editor = self.message_editor.clone();
+        let draft = message_editor.read(cx).text(cx);
+        let contents = self.resolve_message_contents(&message_editor, cx);
+        self.steering_pending = true;
+        self.is_loading_contents = true;
+        cx.emit(AcpThreadViewEvent::Interacted);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let contents = contents.await;
+            let submission = this.update_in(cx, |this, window, cx| {
+                this.is_loading_contents = false;
+                cx.notify();
+                let (content, tracked_buffers) = contents?;
+                if content.is_empty() || message_editor.read(cx).text(cx) != draft {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                this.thread.read(cx).validate_prompt_content(&content)?;
+                message_editor.update(cx, |editor, cx| editor.clear(window, cx));
+                this.thread_error.take();
+                let steer = this
+                    .thread
+                    .update(cx, |thread, cx| thread.steer(turn_id, content.clone(), cx));
+                Ok(Some((steer, content, tracked_buffers)))
+            })?;
+            let result = match submission {
+                Ok(Some((steer, content, tracked_buffers))) => {
+                    Ok(Some((steer.await, content, tracked_buffers)))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.steering_pending = false;
+                match result {
+                    Ok(Some((Ok(acp_thread::SteerOutcome::Injected), _, tracked_buffers))) => {
+                        this.thread
+                            .read(cx)
+                            .action_log()
+                            .clone()
+                            .update(cx, |action_log, cx| {
+                                for buffer in tracked_buffers {
+                                    action_log.buffer_read(buffer, cx);
+                                }
+                            });
+                    }
+                    Ok(Some((Ok(acp_thread::SteerOutcome::PromptRequired), content, tracked_buffers))) => {
+                        let was_paused = this.message_queue.is_paused();
+                        this.add_to_queue(content, tracked_buffers, window, cx);
+                        if was_paused {
+                            this.message_queue.pause();
+                        }
+                    }
+                    Ok(Some((Err(error), content, _))) => {
+                        message_editor.update(cx, |editor, cx| {
+                            if editor.is_empty(cx) {
+                                editor.set_message(content, window, cx);
+                            } else {
+                                editor.append_message(content, Some("\n\n"), window, cx);
+                            }
+                        });
+                        this.handle_thread_error(
+                            error.context("Steering delivery could not be confirmed. The message is in the composer."),
+                            cx,
+                        );
+                    }
+                    Err(error) => this.handle_thread_error(error, cx),
+                    Ok(None) => {}
+                }
+                this.send_queued_if_idle(window, cx);
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn send_queued_if_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let first_editor_focused = self
+            .message_queue
+            .first()
+            .is_some_and(|entry| entry.editor.focus_handle(cx).is_focused(window));
+        self.send_queued_message_after_generation_stopped(first_editor_focused, window, cx);
+    }
+
     fn queue_message(
         &mut self,
         message_editor: Entity<MessageEditor>,
@@ -3220,28 +3359,34 @@ impl ThreadView {
     ) {
         let is_idle = self.thread.read(cx).status() == acp_thread::ThreadStatus::Idle;
 
-        if is_idle {
+        if is_idle && !self.steering_pending {
             self.send_impl(message_editor, window, cx);
             return;
         }
 
+        let draft = message_editor.read(cx).text(cx);
         let contents = self.resolve_message_contents(&message_editor, cx);
 
         cx.spawn_in(window, async move |this, cx| {
-            let (content, tracked_buffers) = contents.await?;
-
-            if content.is_empty() {
-                return Ok::<(), anyhow::Error>(());
-            }
-
+            let contents = contents.await;
             this.update_in(cx, |this, window, cx| {
+                let (content, tracked_buffers) = match contents {
+                    Ok(contents) => contents,
+                    Err(error) => {
+                        this.handle_thread_error(error, cx);
+                        return;
+                    }
+                };
+                if content.is_empty() || message_editor.read(cx).text(cx) != draft {
+                    return;
+                }
                 this.add_to_queue(content, tracked_buffers, window, cx);
                 message_editor.update(cx, |message_editor, cx| {
                     message_editor.clear(window, cx);
                 });
+                this.send_queued_if_idle(window, cx);
                 cx.notify();
-            })?;
-            Ok(())
+            })
         })
         .detach_and_log_err(cx);
     }
@@ -3445,6 +3590,7 @@ impl ThreadView {
     ) -> bool {
         if self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle
             || self.is_loading_contents
+            || self.steering_pending
         {
             return false;
         }
@@ -5943,6 +6089,11 @@ impl ThreadView {
         let has_messages = self.has_visible_conversation(cx);
         let fills_container = !has_messages || editor_expanded;
         let composer_is_read_only = self.message_editor.read(cx).editor().read(cx).read_only(cx);
+        let can_queue = !self.is_loading_contents
+            && !composer_is_read_only
+            && self.thread.read(cx).status() == ThreadStatus::Generating
+            && self.as_native_thread(cx).is_none()
+            && !self.message_editor.read(cx).is_empty(cx);
         let discard_draft_button = composer_is_read_only.then(|| {
             div()
                 .debug_selector(|| "discard-protected-draft".into())
@@ -5964,6 +6115,20 @@ impl ThreadView {
             .py_2()
             .bg(editor_bg_color)
             .justify_center()
+            .when(can_queue, |this| {
+                this.key_context("AgentQueueFollowUp")
+                    .on_action(cx.listener(|this, _: &QueueFollowUp, window, cx| {
+                        if this.thread.read(cx).status() == ThreadStatus::Generating
+                            && !this.is_loading_contents
+                            && !this.message_editor.read(cx).is_empty(cx)
+                        {
+                            cx.emit(AcpThreadViewEvent::Interacted);
+                            this.queue_message(this.message_editor.clone(), window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+            })
             .on_action(cx.listener(Self::handle_message_editor_move_up))
             .map(|this| {
                 if has_messages {
@@ -6061,6 +6226,30 @@ impl ThreadView {
                                             .children(self.model_selector.clone()),
                                     })
                                     .children(self.zedlink_autopilot.clone())
+                                    .when(self.steering_pending, |this| {
+                                        this.child(
+                                            Label::new("Steering…")
+                                                .color(Color::Muted)
+                                                .size(LabelSize::Small),
+                                        )
+                                    })
+                                    .when(
+                                        !self.steering_pending && self.can_steer_draft(cx),
+                                        |this| {
+                                            this.child(
+                                                Button::new("steer-draft", "Steer")
+                                                    .disabled(self.is_loading_contents)
+                                                    .tooltip(Tooltip::text(
+                                                        "Send this message to the active turn",
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.steer_draft(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    )
                                     .child(self.render_send_button(cx)),
                             ),
                     ),
@@ -7079,6 +7268,7 @@ impl ThreadView {
 
         let is_generating = self.thread.read(cx).status() == ThreadStatus::Generating;
         let is_unconfirmed = self.thread.read(cx).status() == ThreadStatus::Unconfirmed;
+        let has_queue_shortcut = self.as_native_thread(cx).is_none();
 
         if self.is_loading_contents {
             div()
@@ -7122,6 +7312,13 @@ impl ThreadView {
                 .tooltip(move |_window, cx| {
                     if is_editor_empty && !is_generating {
                         Tooltip::for_action("Type to Send", &Chat, cx)
+                    } else if is_generating && has_queue_shortcut {
+                        Tooltip::for_action_in(
+                            "Queue for the Next Turn",
+                            &QueueFollowUp,
+                            &focus_handle,
+                            cx,
+                        )
                     } else if is_generating {
                         let focus_handle = focus_handle.clone();
 

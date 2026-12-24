@@ -370,6 +370,8 @@ actions!(
         OpenAddContextMenu,
         /// Interrupts the current generation and sends the message immediately.
         SendImmediately,
+        /// Queues the draft until the active agent turn finishes.
+        QueueFollowUp,
         /// Sends the next queued message immediately.
         SendNextQueuedMessage,
         /// Removes the first message from the queue (the next one to be sent).

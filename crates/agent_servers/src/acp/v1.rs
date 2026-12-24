@@ -1,14 +1,16 @@
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions, FlattenAcpResult as _,
-    ForegroundWork, ReadOnlyConfigOptions, UnsupportedVersion, apply_subagent_update,
-    drain_foreground_queue, enqueue_notification, enqueue_request, first_class_terminal_auth_task,
+    ForegroundWork, ReadOnlyConfigOptions, SessionSteeringRequest, UnsupportedVersion,
+    adapter_release, advertises_steering, apply_subagent_update, drain_foreground_queue,
+    enqueue_notification, enqueue_request, first_class_terminal_auth_task,
     handle_v2_complete_elicitation, handle_v2_create_elicitation, map_acp_error,
     mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
-    terminal_auth_task_id, transport, with_v2_client_ingress, work_dirs_from_session_info,
+    steering_outcome, terminal_auth_task_id, transport, with_v2_client_ingress,
+    work_dirs_from_session_info,
 };
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
-    AgentSessionListResponse, ElicitationStore,
+    AgentSessionListResponse, ElicitationStore, SteerOutcome,
 };
 use action_log::ActionLog;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
@@ -53,6 +55,37 @@ use crate::{CURSOR_ID, GEMINI_ID};
 
 pub const GEMINI_TERMINAL_AUTH_METHOD_ID: &str = "spawn-gemini-cli";
 const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
+
+#[derive(Clone, Copy)]
+enum SteeringMethod {
+    Extension,
+    ConcurrentPrompt,
+}
+
+fn supports_antigravity_steering(
+    info: Option<&acp::Implementation>,
+    capabilities: &acp::AgentCapabilities,
+) -> bool {
+    let Some(version) = info.map(|info| info.version.trim()) else {
+        return false;
+    };
+    let is_antigravity = version.starts_with("agy_acp_server_")
+        || capabilities
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("antigravity"))
+            .is_some_and(serde_json::Value::is_object);
+    if !is_antigravity {
+        return false;
+    }
+    // Older Antigravity servers accepted concurrent prompts but could emit a connection error.
+    adapter_release(version.trim_start_matches("agy_acp_server_"))
+        .is_some_and(|release| release >= (1, 5, 25))
+}
+
+type ConcurrentSteeringPrompt = Shared<Task<Result<acp::PromptResponse, Arc<anyhow::Error>>>>;
+type ActiveSteeringPrompts = Rc<RefCell<Vec<ConcurrentSteeringPrompt>>>;
+
 async fn close_session_and_drain(
     connection: &ConnectionTo<Agent>,
     session_id: acp_v2::SessionId,
@@ -81,6 +114,8 @@ pub struct AcpConnection {
     auth_methods: Vec<acp_v2::AuthMethod>,
     agent_server_store: WeakEntity<AgentServerStore>,
     agent_capabilities: acp::AgentCapabilities,
+    steering_method: Option<SteeringMethod>,
+    active_steering_prompts: Rc<RefCell<HashMap<acp_v2::SessionId, ActiveSteeringPrompts>>>,
     /// Whether Zed advertised the subagents RFD, so the agent reports subagents with it.
     accepts_subagent_updates: bool,
     request_elicitations: Entity<ElicitationStore>,
@@ -667,6 +702,20 @@ impl AcpConnection {
             cx,
         );
 
+        let implementation = response
+            .agent_info
+            .as_ref()
+            .map(|info| (info.name.as_str(), info.version.as_str()));
+        let steering_method = if advertises_steering(response.meta.as_ref(), implementation) {
+            Some(SteeringMethod::Extension)
+        } else if supports_antigravity_steering(
+            response.agent_info.as_ref(),
+            &response.agent_capabilities,
+        ) {
+            Some(SteeringMethod::ConcurrentPrompt)
+        } else {
+            None
+        };
         let agent_info = response.agent_info;
         let telemetry_id = agent_info
             .as_ref()
@@ -734,6 +783,8 @@ impl AcpConnection {
             sessions,
             pending_sessions: RefCell::new(HashMap::default()),
             agent_capabilities: response.agent_capabilities,
+            steering_method,
+            active_steering_prompts: Rc::default(),
             accepts_subagent_updates,
             request_elicitations,
             defaults,
@@ -781,6 +832,8 @@ impl AcpConnection {
             auth_methods: vec![],
             agent_server_store,
             agent_capabilities,
+            steering_method: None,
+            active_steering_prompts: Rc::default(),
             accepts_subagent_updates,
             request_elicitations,
             defaults,
@@ -1650,6 +1703,56 @@ impl AgentConnection for AcpConnection {
         acp_thread::content::validate_prompt_content_for_v1(content)
     }
 
+    fn supports_steering(&self) -> bool {
+        self.steering_method.is_some()
+    }
+
+    fn steer(&self, request: acp_v2::PromptRequest, cx: &mut App) -> Task<Result<SteerOutcome>> {
+        let session_id = request.session_id.clone();
+        let request = match acp_thread::content::prompt_to_v1(request) {
+            Ok(request) => request,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let connection = self.connection.clone();
+        match self.steering_method {
+            Some(SteeringMethod::Extension) => {
+                let request = match SessionSteeringRequest::new(session_id, request.prompt) {
+                    Ok(request) => request,
+                    Err(error) => return Task::ready(Err(error)),
+                };
+                let response = connection.send_request(request);
+                cx.foreground_executor()
+                    .spawn(async move { steering_outcome(response.block_task().await?) })
+            }
+            Some(SteeringMethod::ConcurrentPrompt) => {
+                let Some(prompts) = self
+                    .active_steering_prompts
+                    .borrow()
+                    .get(&session_id)
+                    .cloned()
+                else {
+                    return Task::ready(Ok(SteerOutcome::PromptRequired));
+                };
+                let response = connection.send_request(request);
+                let prompt = cx
+                    .foreground_executor()
+                    .spawn(async move {
+                        response
+                            .block_task()
+                            .await
+                            .map_err(|error| Arc::new(error.into()))
+                    })
+                    .shared();
+                prompts.borrow_mut().push(prompt.clone());
+                cx.foreground_executor().spawn(async move {
+                    prompt.await.map_err(|error| anyhow!("{error:#}"))?;
+                    Ok(SteerOutcome::Injected)
+                })
+            }
+            None => Task::ready(Err(anyhow!("This agent does not support steering"))),
+        }
+    }
+
     fn prompt(
         &self,
         params: acp_v2::PromptRequest,
@@ -1662,8 +1765,42 @@ impl AgentConnection for AcpConnection {
         };
         let conn = self.connection.clone();
         let sessions = self.sessions.clone();
+        let active_steering_prompts =
+            matches!(self.steering_method, Some(SteeringMethod::ConcurrentPrompt))
+                .then(|| self.active_steering_prompts.clone());
         cx.foreground_executor().spawn(async move {
-            let result = conn.send_request(params).block_task().await;
+            let prompts = active_steering_prompts.as_ref().map(|active| {
+                let prompts = ActiveSteeringPrompts::default();
+                active
+                    .borrow_mut()
+                    .insert(session_id.clone(), prompts.clone());
+                prompts
+            });
+            let _remove_prompts = util::defer(|| {
+                if let (Some(active), Some(prompts)) = (&active_steering_prompts, &prompts) {
+                    active.borrow_mut().retain(|id, active_prompts| {
+                        id != &session_id || !Rc::ptr_eq(active_prompts, prompts)
+                    });
+                }
+            });
+            let mut result = conn.send_request(params).block_task().await;
+            if let Some(prompts) = &prompts {
+                // Antigravity can complete the first request before the steered work is done.
+                // Wait before marking the session idle and use the last prompt's stop reason and usage.
+                loop {
+                    let pending = std::mem::take(&mut *prompts.borrow_mut());
+                    if pending.is_empty() {
+                        break;
+                    }
+                    for prompt in pending {
+                        if let Ok(response) = prompt.await
+                            && result.is_ok()
+                        {
+                            result = Ok(response);
+                        }
+                    }
+                }
+            }
 
             let mut suppress_abort_err = false;
 
@@ -2420,6 +2557,119 @@ mod tests {
     use super::*;
     use futures::StreamExt as _;
     use settings::Settings as _;
+
+    #[test]
+    fn steering_extension_leaves_idle_prompts_with_zed() {
+        let capability =
+            acp::Meta::from_iter([("steering".into(), serde_json::json!({"supported": true}))]);
+        assert!(!advertises_steering(
+            Some(&capability),
+            Some(("@agentclientprotocol/codex-acp", "2.3.0"))
+        ));
+        assert!(advertises_steering(
+            Some(&capability),
+            Some(("@agentclientprotocol/codex-acp", "2.4.0"))
+        ));
+
+        let request = SessionSteeringRequest::new(
+            acp_v2::SessionId::new("session"),
+            vec![acp::ContentBlock::Text(acp::TextContent::new(
+                "Adjust the plan",
+            ))],
+        )
+        .expect("serializable ACP content");
+        let request = request.to_untyped_message().expect("steering request");
+        assert_eq!(request.method(), "_session/steering");
+        assert_eq!(
+            request.params(),
+            &serde_json::json!({
+                "sessionId": "session",
+                "prompt": [{"type": "text", "text": "Adjust the plan"}],
+                "_meta": {"steering": {"idleBehavior": "promptRequired"}},
+            })
+        );
+        assert_eq!(
+            steering_outcome(
+                serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"})
+            )
+            .expect("idle steering response"),
+            SteerOutcome::PromptRequired,
+        );
+        assert!(steering_outcome(serde_json::json!({"outcome": "startedNewTurn"})).is_err());
+    }
+
+    #[gpui::test]
+    async fn antigravity_keeps_prompt_active_until_steering_finishes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_settings_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = project::Project::test(fs, [], cx).await;
+        let mut harness = test_support::connect_fake_acp_connection(project, cx).await;
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let (requests, received) = async_channel::unbounded();
+        let _agent_io_task = cx.background_spawn(
+            Agent
+                .v1()
+                .on_receive_request(
+                    async move |request: acp::PromptRequest, responder, _cx| {
+                        requests
+                            .send((request, responder))
+                            .await
+                            .map_err(|_| agent_client_protocol::Error::internal_error())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport),
+        );
+        let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
+        let _client_io_task = cx.background_spawn(connect_client_future(
+            "antigravity-steering-test",
+            client_transport,
+            harness.connection.dispatch_tx.clone(),
+            connection_tx,
+            futures::future::pending(),
+        ));
+        let connection = Rc::get_mut(&mut harness.connection).expect("test connection owner");
+        connection.connection = connection_rx.await.expect("SDK connection");
+        connection.steering_method = Some(SteeringMethod::ConcurrentPrompt);
+        let request = |text: &'static str| {
+            acp_v2::PromptRequest::new(acp_v2::SessionId::new("agy-session"), vec![text.into()])
+        };
+        let mut initial = cx.update(|cx| connection.prompt(request("first"), cx));
+        let (first, finish_first) = received.recv().await.expect("initial request");
+        let steer = cx.update(|cx| connection.steer(request("follow-up"), cx));
+        let (second, finish_second) = received.recv().await.expect("concurrent request");
+        assert_eq!(first.session_id, second.session_id);
+        assert_eq!(
+            second.prompt,
+            vec![acp::ContentBlock::Text(acp::TextContent::new("follow-up"))]
+        );
+
+        finish_first
+            .respond(acp::PromptResponse::new(acp::StopReason::EndTurn))
+            .expect("initial response");
+        cx.run_until_parked();
+        assert!(futures::poll!(&mut initial).is_pending());
+
+        finish_second
+            .respond(acp::PromptResponse::new(acp::StopReason::MaxTurnRequests))
+            .expect("steering response");
+        assert_eq!(
+            steer.await.expect("steering outcome"),
+            SteerOutcome::Injected
+        );
+        assert_eq!(
+            initial.await.expect("final response").stop_reason,
+            acp::StopReason::MaxTurnRequests
+        );
+        assert_eq!(
+            cx.update(|cx| connection.steer(request("idle"), cx))
+                .await
+                .expect("idle outcome"),
+            SteerOutcome::PromptRequired
+        );
+    }
 
     #[test]
     fn test_auth_error_mapping_retains_sdk_record_and_description() {

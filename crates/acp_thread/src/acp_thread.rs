@@ -7532,6 +7532,52 @@ impl AcpThread {
         self.connection.validate_prompt_content(content)
     }
 
+    pub fn steer(
+        &mut self,
+        turn_id: u64,
+        content: Vec<acp_v2::ContentBlock>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<SteerOutcome>> {
+        if self.current_turn_id() != Some(turn_id) {
+            return Task::ready(Ok(SteerOutcome::PromptRequired));
+        }
+        if let Err(error) = self.validate_prompt_content(&content) {
+            return Task::ready(Err(error));
+        }
+        let request = acp_v2::PromptRequest::new(self.session_id().clone(), content.clone());
+        let steer = self.connection.steer(request, cx);
+        // Completion-based adapters do not echo locally submitted prompts.
+        if self.uses_reported_activity() {
+            return steer;
+        }
+        cx.spawn(async move |this, cx| {
+            let outcome = steer.await?;
+            if outcome == SteerOutcome::Injected {
+                this.update(cx, |this, cx| {
+                    this.flush_streaming_text(cx);
+                    let language_registry = this.project.read(cx).languages().clone();
+                    let path_style = this.project.read(cx).path_style(cx);
+                    let mut message = MessageContent::default();
+                    for chunk in content {
+                        message.append_prompt(chunk, &language_registry, path_style, cx);
+                    }
+                    this.push_entry(
+                        AgentThreadEntry::UserMessage(UserMessage {
+                            identity: MessageIdentity::Legacy(None),
+                            meta: None,
+                            client_id: None,
+                            is_optimistic: true,
+                            content: message,
+                            indented: false,
+                        }),
+                        cx,
+                    );
+                })?;
+            }
+            Ok(outcome)
+        })
+    }
+
     fn send_inner(
         &mut self,
         id: SubmissionId,

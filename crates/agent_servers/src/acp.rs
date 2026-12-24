@@ -42,6 +42,68 @@ use util::path_list::PathList;
 
 const EXIT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
+#[derive(
+    Clone, Debug, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
+#[request(method = "_session/steering", response = serde_json::Value)]
+struct SessionSteeringRequest {
+    #[serde(rename = "sessionId")]
+    session_id: acp_v2::SessionId,
+    prompt: serde_json::Value,
+    #[serde(rename = "_meta")]
+    meta: serde_json::Value,
+}
+
+impl SessionSteeringRequest {
+    fn new(session_id: acp_v2::SessionId, prompt: impl serde::Serialize) -> Result<Self> {
+        Ok(Self {
+            session_id,
+            prompt: serde_json::to_value(prompt)?,
+            meta: serde_json::json!({"steering": {"idleBehavior": "promptRequired"}}),
+        })
+    }
+}
+
+fn adapter_release(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-', '+']);
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+fn advertises_steering(meta: Option<&acp_v2::Meta>, adapter: Option<(&str, &str)>) -> bool {
+    // Early versions advertised steering but could start an untracked turn on an idle race.
+    let minimum = adapter.and_then(|(name, version)| {
+        let minimum = match name.rsplit('/').next()? {
+            "codex-acp" => (2, 4, 0),
+            "claude-agent-acp" => (0, 64, 0),
+            _ => return None,
+        };
+        Some((adapter_release(version), minimum))
+    });
+    minimum.is_none_or(|(release, minimum)| release.is_some_and(|release| release >= minimum))
+        && meta
+            .and_then(|meta| meta.get("steering"))
+            .and_then(|steering| steering.get("supported"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
+fn steering_outcome(response: serde_json::Value) -> Result<acp_thread::SteerOutcome> {
+    use acp_thread::SteerOutcome;
+    match response.get("outcome").and_then(serde_json::Value::as_str) {
+        Some("injected") => Ok(SteerOutcome::Injected),
+        Some("promptRequired") => Ok(SteerOutcome::PromptRequired),
+        Some("failed") => Err(anyhow!("The agent could not steer the active turn")),
+        _ => Err(anyhow!("The agent returned an unexpected steering outcome")),
+    }
+}
+
 fn mcp_configurations_for_project(
     project: &Entity<Project>,
     cx: &App,
