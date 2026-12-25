@@ -365,6 +365,12 @@
     },
   },
   {
+    "context": "AgentSteer > Editor && !showing_completions",
+    "bindings": {
+      "ctrl-shift-enter": "agent::SteerActiveTurn",
+    },
+  },
+  {
     "context": "AgentQueueFollowUp > Editor && !showing_completions && !in_snippet",
     "bindings": {
       "tab": "agent::QueueFollowUp",

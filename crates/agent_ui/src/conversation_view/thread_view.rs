@@ -6076,6 +6076,7 @@ impl ThreadView {
         }
 
         let focus_handle = self.message_editor.focus_handle(cx);
+        let steer_focus_handle = focus_handle.clone();
         let editor_bg_color = cx.theme().colors().editor_background;
 
         let editor_expanded = self.editor_expanded;
@@ -6093,6 +6094,7 @@ impl ThreadView {
             && !composer_is_read_only
             && self.thread.read(cx).status() == ThreadStatus::Generating
             && self.as_native_thread(cx).is_none();
+        let can_steer = can_queue && self.can_steer_draft(cx) && !self.steering_pending;
         let discard_draft_button = composer_is_read_only.then(|| {
             div()
                 .debug_selector(|| "discard-protected-draft".into())
@@ -6115,7 +6117,11 @@ impl ThreadView {
             .bg(editor_bg_color)
             .justify_center()
             .when(can_queue, |this| {
-                this.key_context("AgentQueueFollowUp")
+                this.key_context(if can_steer {
+                    "AgentQueueFollowUp AgentSteer"
+                } else {
+                    "AgentQueueFollowUp"
+                })
                     .on_action(cx.listener(|this, _: &QueueFollowUp, window, cx| {
                         if this.thread.read(cx).status() == ThreadStatus::Generating
                             && !this.is_loading_contents
@@ -6125,6 +6131,11 @@ impl ThreadView {
                             this.queue_message(this.message_editor.clone(), window, cx);
                         } else {
                             cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &SteerActiveTurn, window, cx| {
+                        if this.can_steer_draft(cx) {
+                            this.steer_draft(window, cx);
                         }
                     }))
             })
@@ -6238,9 +6249,22 @@ impl ThreadView {
                                             this.child(
                                                 Button::new("steer-draft", "Steer")
                                                     .disabled(self.is_loading_contents)
-                                                    .tooltip(Tooltip::text(
-                                                        "Send this message to the active turn",
+                                                    .key_binding(KeyBinding::for_action_in(
+                                                        &SteerActiveTurn,
+                                                        &steer_focus_handle,
+                                                        cx,
                                                     ))
+                                                    .tooltip({
+                                                        let focus_handle = steer_focus_handle.clone();
+                                                        move |_window, cx| {
+                                                            Tooltip::for_action_in(
+                                                                "Send this message to the active turn",
+                                                                &SteerActiveTurn,
+                                                                &focus_handle,
+                                                                cx,
+                                                            )
+                                                        }
+                                                    })
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
                                                             this.steer_draft(window, cx);
