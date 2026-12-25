@@ -509,6 +509,7 @@ dependencies = [
  "language_models",
  "languages",
  "libc",
+ "livekit_client",
  "log",
  "lru",
  "lsp",

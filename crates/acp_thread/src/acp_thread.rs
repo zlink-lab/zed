@@ -2771,7 +2771,7 @@ impl ContentBlock {
         cx: &mut App,
     ) -> RenderBlock {
         let description = match content {
-            acp_v2::ContentBlock::Audio(_) => "Audio content is not supported.",
+            acp_v2::ContentBlock::Audio(_) => "Audio attachment (playback unavailable).",
             acp_v2::ContentBlock::Other(_) => "Unknown content type is not supported.",
             _ => "This content is not supported.",
         };
@@ -9963,7 +9963,7 @@ mod tests {
                     "[@https://example.com/resource](https://example.com/resource)\n\n",
                     "tool://archive.bin\n\n",
                     "Image content could not be displayed.\n\n",
-                    "Audio content is not supported.\n\nafter",
+                    "Audio attachment (playback unavailable).\n\nafter",
                 )
             );
             assert_eq!(
@@ -9976,7 +9976,7 @@ mod tests {
                     "```\nresource text\n```",
                     "[@https://example.com/resource](https://example.com/resource)",
                     "Image content could not be displayed.",
-                    "Audio content is not supported.",
+                    "Audio attachment (playback unavailable).",
                     "after",
                 ]
             );
@@ -10183,7 +10183,7 @@ mod tests {
                     "private-audio-data",
                     "audio/wav",
                 )),
-                "Audio content is not supported.",
+                "Audio attachment (playback unavailable).",
             ),
         ] {
             thread.update(cx, |thread, cx| {
@@ -16558,7 +16558,7 @@ mod tests {
                         "Retained resource text\n\n",
                         "`Image`\n\n",
                         "https://example.com/context\n\n",
-                        "Audio content is not supported.\n\n",
+                        "Audio attachment (playback unavailable).\n\n",
                         "summary://attachment\n\n",
                     )
                 );
@@ -16596,7 +16596,7 @@ mod tests {
             assert!(
                 thread
                     .to_markdown(cx)
-                    .contains("Audio content is not supported.")
+                    .contains("Audio attachment (playback unavailable).")
             );
         });
     }

@@ -1700,6 +1700,13 @@ impl AgentConnection for AcpConnection {
     }
 
     fn validate_prompt_content(&self, content: &[acp_v2::ContentBlock]) -> Result<()> {
+        anyhow::ensure!(
+            self.agent_capabilities.prompt_capabilities.audio
+                || !content
+                    .iter()
+                    .any(|block| matches!(block, acp_v2::ContentBlock::Audio(_))),
+            "This agent does not support audio prompts"
+        );
         acp_thread::content::validate_prompt_content_for_v1(content)
     }
 

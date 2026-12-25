@@ -6,6 +6,10 @@ use crate::{
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
 };
 use agent_client_protocol::v2::schema as acp_v2;
+#[cfg(feature = "audio")]
+use base64::Engine as _;
+#[cfg(feature = "audio")]
+use livekit_client::CaptureInput;
 use std::{cell::RefCell, path::Path};
 
 use acp_thread::{
@@ -793,6 +797,10 @@ pub struct ThreadView {
     remote_submissions: std::collections::VecDeque<(SubmissionId, String, usize)>,
     pub _subscriptions: Vec<Subscription>,
     pub message_editor: Entity<MessageEditor>,
+    #[cfg(feature = "audio")]
+    voice_recording: Option<CaptureInput>,
+    #[cfg(feature = "audio")]
+    voice_generation: u64,
     pub add_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub thinking_effort_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub fast_mode_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1233,7 +1241,7 @@ impl ThreadView {
                 this._draft_resolve_task.take();
                 return;
             }
-            let is_empty = editor.read(cx).text(cx).is_empty();
+            let is_empty = editor.read(cx).text(cx).is_empty() && !editor.read(cx).has_audio();
             let draft_contents_task = if is_empty {
                 None
             } else {
@@ -1268,6 +1276,10 @@ impl ThreadView {
             .map(|(submission_id, _)| submission_id)
             .collect();
         let mut this = Self {
+            #[cfg(feature = "audio")]
+            voice_recording: None,
+            #[cfg(feature = "audio")]
+            voice_generation: 0,
             root_thread_id,
             session_id,
             parent_session_id,
@@ -2304,7 +2316,81 @@ impl ThreadView {
         }
     }
 
+    #[cfg(feature = "audio")]
+    fn stop_voice_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(recording) = self.voice_recording.take() else {
+            return;
+        };
+        self.voice_generation = self.voice_generation.wrapping_add(1);
+        match recording.finish_wav() {
+            Ok(wav) => {
+                let data = base64::engine::general_purpose::STANDARD.encode(wav);
+                self.message_editor
+                    .update(cx, |editor, cx| editor.add_audio(data, cx));
+            }
+            Err(error) => self.handle_thread_error(error, cx),
+        }
+        cx.notify();
+    }
+
+    #[cfg(feature = "audio")]
+    fn toggle_voice_recording(&mut self, cx: &mut Context<Self>) {
+        if self.voice_recording.is_some() {
+            self.stop_voice_recording(cx);
+            return;
+        }
+        if !self
+            .session_capabilities
+            .read()
+            .prompt_capabilities()
+            .audio
+            .is_some()
+            || self.message_editor.read(cx).editor().read(cx).read_only(cx)
+            || self.message_editor.read(cx).has_audio()
+            || self.is_loading_contents
+        {
+            return;
+        }
+        match CaptureInput::start_bounded(Duration::from_secs(180)) {
+            Ok(recording) => {
+                self.voice_recording = Some(recording);
+                self.voice_generation = self.voice_generation.wrapping_add(1);
+                let generation = self.voice_generation;
+                cx.spawn(async move |this, cx| {
+                    for second in 1..=180 {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let finished = this
+                            .update(cx, |this, cx| {
+                                if this.voice_generation != generation {
+                                    return true;
+                                }
+                                if second == 180
+                                    || this.voice_recording.as_ref().is_some_and(|r| r.is_full())
+                                {
+                                    this.stop_voice_recording(cx);
+                                    return true;
+                                }
+                                false
+                            })
+                            .unwrap_or(true);
+                        if finished {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+            }
+            Err(error) => self.handle_thread_error(error, cx),
+        }
+    }
+
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "audio")]
+        if self.voice_recording.is_some() {
+            self.stop_voice_recording(cx);
+            return;
+        }
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -2321,10 +2407,11 @@ impl ThreadView {
         }
 
         let draft = self.message_editor.read(cx).text(cx);
-        if let Some(command) = self
-            .available_local_commands(cx)
-            .into_iter()
-            .find(|command| draft.trim() == format!("/{}", command.keyword()))
+        if !self.message_editor.read(cx).has_audio()
+            && let Some(command) = self
+                .available_local_commands(cx)
+                .into_iter()
+                .find(|command| draft.trim() == format!("/{}", command.keyword()))
         {
             self.message_editor
                 .update(cx, |editor, cx| editor.clear(window, cx));
@@ -2361,7 +2448,7 @@ impl ThreadView {
 
         let text = message_editor.read(cx).text(cx);
         let text = text.trim();
-        if text == "/login" || text == "/logout" {
+        if (text == "/login" || text == "/logout") && !message_editor.read(cx).has_audio() {
             let connection = thread.read(cx).connection().clone();
             let can_login = connection
                 .auth_methods()
@@ -2400,8 +2487,11 @@ impl ThreadView {
         // A built-in command (e.g. `/compact`): run the bare command without
         // echoing it as a user message, and queue any trailing text the user
         // typed so it isn't silently dropped.
-        let native_command =
-            leading_native_command(text, self.session_capabilities.read().available_commands());
+        let native_command = if message_editor.read(cx).has_audio() {
+            None
+        } else {
+            leading_native_command(text, self.session_capabilities.read().available_commands())
+        };
         if let Some(command_name) = native_command {
             cx.emit(AcpThreadViewEvent::Interacted);
             self.send_command_queueing_remainder(message_editor, command_name, window, cx);
@@ -2759,6 +2849,12 @@ impl ThreadView {
     }
 
     pub fn interrupt_and_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "audio")]
+        if self.voice_recording.is_some() {
+            self.stop_voice_recording(cx);
+            return;
+        }
+
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -3261,6 +3357,12 @@ impl ThreadView {
     }
 
     fn steer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "audio")]
+        if self.voice_recording.is_some() {
+            self.stop_voice_recording(cx);
+            return;
+        }
+
         if self.is_loading_contents || self.steering_pending {
             return;
         }
@@ -3270,6 +3372,7 @@ impl ThreadView {
         };
         let message_editor = self.message_editor.clone();
         let draft = message_editor.read(cx).text(cx);
+        let draft_blocks = message_editor.read(cx).draft_content_blocks_snapshot(cx);
         let contents = self.resolve_message_contents(&message_editor, cx);
         self.steering_pending = true;
         self.is_loading_contents = true;
@@ -3281,7 +3384,10 @@ impl ThreadView {
                 this.is_loading_contents = false;
                 cx.notify();
                 let (content, tracked_buffers) = contents?;
-                if content.is_empty() || message_editor.read(cx).text(cx) != draft {
+                if content.is_empty()
+                    || message_editor.read(cx).text(cx) != draft
+                    || message_editor.read(cx).draft_content_blocks_snapshot(cx) != draft_blocks
+                {
                     return Ok::<_, anyhow::Error>(None);
                 }
                 this.thread.read(cx).validate_prompt_content(&content)?;
@@ -3357,6 +3463,12 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "audio")]
+        if self.voice_recording.is_some() {
+            self.stop_voice_recording(cx);
+            return;
+        }
+
         let is_idle = self.thread.read(cx).status() == acp_thread::ThreadStatus::Idle;
 
         if is_idle && !self.steering_pending {
@@ -3365,6 +3477,7 @@ impl ThreadView {
         }
 
         let draft = message_editor.read(cx).text(cx);
+        let draft_blocks = message_editor.read(cx).draft_content_blocks_snapshot(cx);
         let contents = self.resolve_message_contents(&message_editor, cx);
 
         cx.spawn_in(window, async move |this, cx| {
@@ -3377,7 +3490,10 @@ impl ThreadView {
                         return;
                     }
                 };
-                if content.is_empty() || message_editor.read(cx).text(cx) != draft {
+                if content.is_empty()
+                    || message_editor.read(cx).text(cx) != draft
+                    || message_editor.read(cx).draft_content_blocks_snapshot(cx) != draft_blocks
+                {
                     return;
                 }
                 this.add_to_queue(content, tracked_buffers, window, cx);
@@ -6216,6 +6332,7 @@ impl ThreadView {
                                     .flex_wrap()
                                     .gap_0p5()
                                     .child(self.render_add_context_button(cx))
+                                    .children(self.render_voice_controls(cx))
                                     .child(self.render_follow_toggle(cx))
                                     .children(self.render_fast_mode_control(cx))
                                     .children(self.render_thinking_control(cx)),
@@ -6249,11 +6366,6 @@ impl ThreadView {
                                             this.child(
                                                 Button::new("steer-draft", "Steer")
                                                     .disabled(self.is_loading_contents)
-                                                    .key_binding(KeyBinding::for_action_in(
-                                                        &SteerActiveTurn,
-                                                        &steer_focus_handle,
-                                                        cx,
-                                                    ))
                                                     .tooltip({
                                                         let focus_handle = steer_focus_handle.clone();
                                                         move |_window, cx| {
@@ -7282,6 +7394,73 @@ impl ThreadView {
                 y: px(-2.0),
             })
             .anchor(gpui::Anchor::BottomLeft)
+    }
+
+    #[cfg(feature = "audio")]
+    fn render_voice_controls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let recording = self.voice_recording.is_some();
+        let has_audio = self.message_editor.read(cx).has_audio();
+        let supports_audio = self
+            .session_capabilities
+            .read()
+            .prompt_capabilities()
+            .audio
+            .is_some();
+        let disabled = !supports_audio
+            || has_audio
+            || self.is_loading_contents
+            || self.message_editor.read(cx).editor().read(cx).read_only(cx);
+        Some(
+            h_flex()
+                .gap_0p5()
+                .child(
+                    IconButton::new(
+                        "record-audio",
+                        if recording {
+                            IconName::Stop
+                        } else {
+                            IconName::Mic
+                        },
+                    )
+                    .disabled(disabled && !recording)
+                    .icon_color(if recording {
+                        Color::Error
+                    } else {
+                        Color::Muted
+                    })
+                    .tooltip(Tooltip::text(if recording {
+                        "Stop recording (up to 3 minutes)"
+                    } else if !supports_audio {
+                        "This agent does not advertise audio support"
+                    } else if has_audio {
+                        "Remove the existing audio to record again"
+                    } else {
+                        "Record audio for this agent (up to 3 minutes). Audio may be sent to the agent's provider."
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_voice_recording(cx))),
+                )
+                .when(recording, |this| {
+                    this.child(Label::new("Recording…").size(LabelSize::Small))
+                })
+                .when(has_audio, |this| {
+                    this.child(Label::new("Audio attached").size(LabelSize::Small))
+                        .child(
+                            IconButton::new("remove-audio", IconName::Close)
+                                .disabled(self.is_loading_contents || self.message_editor.read(cx).editor().read(cx).read_only(cx))
+                                .tooltip(Tooltip::text("Remove audio"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.message_editor
+                                        .update(cx, |editor, cx| editor.remove_audio(cx));
+                                })),
+                        )
+                })
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(feature = "audio"))]
+    fn render_voice_controls(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
     }
 
     fn render_send_button(&self, cx: &mut Context<Self>) -> AnyElement {
