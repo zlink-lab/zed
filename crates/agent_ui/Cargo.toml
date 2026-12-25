@@ -22,7 +22,7 @@ test-support = [
     "workspace/test-support",
     "agent/test-support",
 ]
-audio = ["dep:audio"]
+audio = ["dep:audio", "dep:livekit_client"]
 unit-eval = []
 
 [dependencies]
@@ -75,6 +75,7 @@ language.workspace = true
 language_model.workspace = true
 libc.workspace = true
 language_models.workspace = true
+livekit_client = { workspace = true, optional = true }
 log.workspace = true
 lru.workspace = true
 lsp.workspace = true

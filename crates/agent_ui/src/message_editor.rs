@@ -208,6 +208,7 @@ impl PromptCompletionProviderDelegate for MessageEditorCompletionDelegate {
 
 pub struct MessageEditor {
     mention_set: Entity<MentionSet>,
+    audio_attachments: Vec<acp_v2::ContentBlock>,
     editor: Entity<Editor>,
     workspace: WeakEntity<Workspace>,
     session_capabilities: SharedSessionCapabilities,
@@ -625,6 +626,7 @@ impl MessageEditor {
         Self {
             editor,
             mention_set,
+            audio_attachments: Vec::new(),
             workspace,
             session_capabilities,
             local_commands,
@@ -750,7 +752,25 @@ impl MessageEditor {
     }
 
     pub fn is_empty(&self, cx: &App) -> bool {
-        self.editor.read(cx).text(cx).trim().is_empty()
+        self.audio_attachments.is_empty() && self.editor.read(cx).text(cx).trim().is_empty()
+    }
+
+    pub fn has_audio(&self) -> bool {
+        !self.audio_attachments.is_empty()
+    }
+
+    pub fn add_audio(&mut self, data: String, cx: &mut Context<Self>) {
+        self.audio_attachments
+            .push(acp_v2::ContentBlock::Audio(acp_v2::AudioContent::new(
+                data,
+                "audio/wav",
+            )));
+        cx.notify();
+    }
+
+    pub fn remove_audio(&mut self, cx: &mut Context<Self>) {
+        self.audio_attachments.clear();
+        cx.notify();
     }
 
     pub fn is_completions_menu_visible(&self, cx: &App) -> bool {
@@ -874,9 +894,19 @@ impl MessageEditor {
             )
         };
         let agent_id = self.agent_id.clone();
+        let audio_supported = self
+            .session_capabilities
+            .read()
+            .prompt_capabilities()
+            .audio
+            .is_some();
+        let has_audio = self.has_audio();
         let build_task = self.build_content_blocks(full_mention_content, cx);
 
         cx.spawn(async move |_, _cx| {
+            if has_audio && !audio_supported {
+                return Err(anyhow!("This agent does not support audio prompts. Remove the audio attachment or choose an agent that supports audio."));
+            }
             Self::validate_slash_commands(
                 &text,
                 &available_commands,
@@ -907,6 +937,7 @@ impl MessageEditor {
             .mention_set
             .update(cx, |store, cx| store.contents(full_mention_content, cx));
         let editor = self.editor.clone();
+        let audio_attachments = self.audio_attachments.clone();
         let supports_embedded_context =
             self.session_capabilities.read().supports_embedded_context();
 
@@ -916,7 +947,7 @@ impl MessageEditor {
                 let crease_snapshot = editor.display_map.read(cx).crease_snapshot();
                 let buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
                 let text = editor.text(cx);
-                build_chunks_from_creases(
+                let (mut chunks, buffers) = build_chunks_from_creases(
                     &text,
                     &crease_snapshot,
                     &buffer_snapshot,
@@ -926,7 +957,9 @@ impl MessageEditor {
                             .remove(crease_id)
                             .map(|(uri, mention)| (uri, Some(mention)))
                     },
-                )
+                );
+                chunks.extend(audio_attachments);
+                (chunks, buffers)
             }))
         })
     }
@@ -941,13 +974,14 @@ impl MessageEditor {
         let mention_set = self.mention_set.read(cx);
         let supports_embedded_context =
             self.session_capabilities.read().supports_embedded_context();
-        let (chunks, _tracked_buffers) = build_chunks_from_creases(
+        let (mut chunks, _tracked_buffers) = build_chunks_from_creases(
             &text,
             &crease_snapshot,
             &buffer_snapshot,
             supports_embedded_context,
             |crease_id| mention_set.resolved_mention_for_crease(crease_id),
         );
+        chunks.extend(self.audio_attachments.clone());
         chunks
     }
 
@@ -956,6 +990,8 @@ impl MessageEditor {
             editor.clear(window, cx);
         });
         self.clear_mentions(cx);
+        self.audio_attachments.clear();
+        cx.notify();
     }
 
     fn clear_mentions(&mut self, cx: &mut Context<Self>) {
@@ -1724,7 +1760,9 @@ impl MessageEditor {
         self.editor
             .update(cx, |editor, cx| editor.set_text("", window, cx));
         self.clear_mentions(cx);
+        self.audio_attachments.clear();
         self.insert_message_blocks(message, false, window, cx);
+        cx.notify();
     }
 
     pub fn set_source_message(
@@ -1799,6 +1837,10 @@ impl MessageEditor {
 
         for chunk in message {
             match chunk {
+                block @ acp_v2::ContentBlock::Audio(_) => {
+                    self.audio_attachments.push(block);
+                    cx.notify();
+                }
                 acp_v2::ContentBlock::Text(text_content) => {
                     append_normalized(&mut text, text_content.text);
                 }
@@ -6022,6 +6064,53 @@ mod tests {
         let mention_uris =
             message_editor.update(cx, |editor, cx| editor.mention_set.read(cx).mentions());
         assert_eq!(mention_uris.len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_audio_draft_round_trip(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message_editor, cx) = setup_message_editor(cx).await;
+        let audio = acp_v2::ContentBlock::Audio(acp_v2::AudioContent::new("YXVkaW8=", "audio/wav"));
+        message_editor.update(cx, |editor, _| {
+            editor.session_capabilities.write().set_prompt_capabilities(
+                acp_v2::PromptCapabilities::new().audio(acp_v2::PromptAudioCapabilities::new()),
+            );
+        });
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_message(vec![audio.clone()], window, cx);
+            assert!(!editor.is_empty(cx));
+            assert_eq!(
+                editor.draft_content_blocks_snapshot(cx),
+                vec![audio.clone()]
+            );
+        });
+        let blocks = message_editor
+            .update(cx, |editor, cx| editor.contents(false, cx))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(blocks, vec![audio.clone()]);
+        message_editor.update(cx, |editor, _| {
+            editor
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(acp_v2::PromptCapabilities::new());
+        });
+        assert!(
+            message_editor
+                .update(cx, |editor, cx| editor.contents(false, cx))
+                .await
+                .is_err()
+        );
+        assert!(message_editor.read_with(cx, |editor, _| editor.has_audio()));
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.clear(window, cx);
+            assert!(editor.is_empty(cx));
+            editor.append_message(vec![audio], None, window, cx);
+            assert!(editor.has_audio());
+            editor.remove_audio(cx);
+            assert!(editor.is_empty(cx));
+        });
     }
 
     #[gpui::test]

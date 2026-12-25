@@ -5148,6 +5148,34 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_audio_draft_sent_to_capable_agent(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new()
+            .with_receipt_submissions(true)
+            .with_prompt_capabilities(watch::Receiver::constant(
+                acp_v2::PromptCapabilities::new().audio(acp_v2::PromptAudioCapabilities::new()),
+            ));
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let view = active_thread(&conversation, cx);
+        let editor = message_editor(&conversation, cx);
+        let response = connection.defer_next_receipt_response();
+        editor.update(cx, |editor, cx| editor.add_audio("YXVkaW8=".into(), cx));
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            connection.take_receipt_prompt(),
+            Some(vec![acp_v2::ContentBlock::Audio(
+                acp_v2::AudioContent::new("YXVkaW8=", "audio/wav")
+            )])
+        );
+        response
+            .send(Ok(acp_v2::PromptResponse::new("audio-receipt")))
+            .expect("response pending");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
     async fn test_receipt_submission_waits_for_echo_and_reported_idle(cx: &mut TestAppContext) {
         init_test(cx);
 
