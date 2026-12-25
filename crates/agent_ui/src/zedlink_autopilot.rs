@@ -443,6 +443,40 @@ impl AutopilotControl {
         .detach();
     }
 
+    fn cancel_jobs(&self, job_ids: Vec<String>, cx: &mut Context<Self>) {
+        let gateway = self.gateway.clone();
+        let workspace = self.workspace.clone();
+        let answer = cx.background_spawn(async move {
+            let mut failures = Vec::new();
+            for job_id in job_ids {
+                if let Err(failure) = call(&gateway, "autopilot.cancel", json!({"job_id": job_id}))
+                {
+                    failures.push(failure);
+                }
+            }
+            failures
+        });
+        cx.spawn(async move |this, cx| {
+            let failures = answer.await;
+            if let Ok(refresh) = this.update(cx, |this, cx| this.refresh(cx)) {
+                refresh.await;
+            }
+            cx.update(|cx| {
+                if let Some(failure) = failures.first() {
+                    let message = format!(
+                        "Не удалось отменить задач: {}. {}",
+                        failures.len(),
+                        failure.message()
+                    );
+                    show_toast(&workspace, message.into(), false, cx);
+                } else {
+                    show_toast(&workspace, "Все задачи отменены".into(), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn composer_text(&self, cx: &App) -> String {
         self.message_editor.read(cx).text(cx).trim().to_owned()
     }
@@ -604,6 +638,17 @@ impl AutopilotControl {
 
             if !status.jobs.is_empty() {
                 menu = menu.separator().header("Запланировано в этом чате");
+                let job_ids = status
+                    .jobs
+                    .iter()
+                    .map(|job| job.job_id.clone())
+                    .collect::<Vec<_>>();
+                let cancel_control = control.clone();
+                menu = menu.entry("Отменить все", None, move |_window, cx| {
+                    cancel_control
+                        .update(cx, |this, cx| this.cancel_jobs(job_ids.clone(), cx))
+                        .log_err();
+                });
                 for job in &status.jobs {
                     let control = control.clone();
                     let job_id = job.job_id.clone();
