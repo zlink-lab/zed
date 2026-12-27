@@ -21,10 +21,14 @@ loopback WebSocket, so it cannot receive voice events or delegate them into an
 agent turn; transcripts are read directly from the WebRTC data channel. The
 loopback connection is checked before audio is played. An unexpected agent turn
 also stops the session. The original login may be updated by Codex when it
-refreshes credentials. If the login, browser, network or voice session fails,
+refreshes credentials. If the login, network or voice session fails,
 the existing draft is kept.
 
-This experimental integration needs Node.js 22+, Chromium or Google Chrome,
-and Codex CLI 0.180.0. `CODEX_DICTATION_CHROMIUM` can specify the browser path.
+This experimental integration needs Node.js 22+, Codex CLI 0.180.0, and the
+native Node WebRTC library. Linux bundles include this library. For a source
+build, install it on the machine running Zed with
+`./script/install-codex-dictation-webrtc`. It is installed under
+`${XDG_DATA_HOME:-~/.local/share}/zed/codex-dictation`. The audio transport does
+not require a browser. Each recording currently uses its own voice session.
 
 Run the client checks with `python3 script/test-codex-dictation.py`.

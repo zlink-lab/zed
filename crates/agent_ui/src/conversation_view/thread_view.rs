@@ -2400,8 +2400,17 @@ impl ThreadView {
                 use std::io::Write as _;
                 use std::process::{Command, Stdio};
 
-                let mut child = Command::new("node")
-                    .arg("--input-type=module")
+                let mut command = Command::new("node");
+                if std::env::var_os("ZED_DICTATION_WEBRTC_MODULE").is_none()
+                    && let Ok(executable) = std::env::current_exe()
+                    && let Some(bundle) = executable.parent().and_then(|parent| parent.parent())
+                {
+                    let module = bundle.join("share/codex-dictation/node_modules/@roamhq/wrtc/lib/index.js");
+                    if module.is_file() {
+                        command.env("ZED_DICTATION_WEBRTC_MODULE", module);
+                    }
+                }
+                let mut child = command.arg("--input-type=module")
                     .arg("-e")
                     .arg(include_str!("../codex_dictation.mjs"))
                     .env("ZED_DICTATION_CODEX", codex_path)

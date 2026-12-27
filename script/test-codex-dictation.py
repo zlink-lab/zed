@@ -10,6 +10,7 @@ import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "crates/agent_ui/src/codex_dictation.mjs"
+WEBRTC = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "zed/codex-dictation/node_modules/@roamhq/wrtc/lib/index.js"
 
 
 def silent_wav():
@@ -61,6 +62,15 @@ class CodexDictationTests(unittest.TestCase):
         self.assertIn(b"Expected a WAV", result.stderr)
         self.assertFalse(self.calls.exists())
 
+    def test_wrong_sample_rate_is_rejected_before_starting_codex(self):
+        self.make_codex("codex-cli 0.180.0")
+        audio = bytearray(silent_wav())
+        audio[24:28] = (48000).to_bytes(4, "little")
+        result = self.run_helper(audio)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"16 kHz mono PCM", result.stderr)
+        self.assertFalse(self.calls.exists())
+
     def test_unsupported_codex_is_rejected(self):
         self.make_codex("codex-cli 0.179.0")
         result = self.run_helper(silent_wav())
@@ -68,16 +78,16 @@ class CodexDictationTests(unittest.TestCase):
         self.assertIn(b"supports Codex CLI 0.180.0", result.stderr)
         self.assertFalse(self.calls.exists())
 
-    def test_missing_browser_reports_an_error(self):
+    def test_missing_native_webrtc_reports_an_error(self):
         self.make_codex("codex-cli 0.180.0")
-        self.environment["CODEX_DICTATION_CHROMIUM"] = str(self.root / "missing-browser")
+        self.environment["ZED_DICTATION_WEBRTC_MODULE"] = str(self.root / "missing-module")
         result = self.run_helper(silent_wav())
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"Could not start Chromium", result.stderr)
+        self.assertIn(b"Native WebRTC is unavailable", result.stderr)
 
     @unittest.skipUnless(
-        any(Path(path).exists() for path in ("/usr/bin/chromium", "/usr/bin/google-chrome", "/usr/bin/chromium-browser")),
-        "Chromium is required",
+        WEBRTC.exists(),
+        "Native WebRTC is required",
     )
     def test_api_key_account_never_starts_a_voice_thread(self):
         self.make_codex("codex-cli 0.180.0")
@@ -87,8 +97,8 @@ class CodexDictationTests(unittest.TestCase):
         self.assertEqual(self.calls.read_text().splitlines(), ["initialize", "account/read"])
 
     @unittest.skipUnless(
-        any(Path(path).exists() for path in ("/usr/bin/chromium", "/usr/bin/google-chrome", "/usr/bin/chromium-browser")),
-        "Chromium is required",
+        WEBRTC.exists(),
+        "Native WebRTC is required",
     )
     def test_thread_uses_isolated_home_and_loopback_gateway(self):
         original_home = self.root / "original-home"
@@ -122,8 +132,8 @@ class CodexDictationTests(unittest.TestCase):
         self.assertRegex(record["config"]["experimental_realtime_ws_base_url"], r"^http://127\.0\.0\.1:[0-9]+/[0-9a-f]{48}$")
 
     @unittest.skipUnless(
-        any(Path(path).exists() for path in ("/usr/bin/chromium", "/usr/bin/google-chrome", "/usr/bin/chromium-browser")),
-        "Chromium is required",
+        WEBRTC.exists(),
+        "Native WebRTC is required",
     )
     def test_unexpected_agent_turn_stops_dictation(self):
         self.fake_codex.write_text(

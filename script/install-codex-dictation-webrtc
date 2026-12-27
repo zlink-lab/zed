@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/zed/codex-dictation"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+mkdir -p "$data_dir"
+cp "$script_dir"/codex-dictation/package{,-lock}.json "$data_dir/"
+npm ci --prefix "$data_dir" --omit=dev --no-audit --no-fund

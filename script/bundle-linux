@@ -210,6 +210,14 @@ mkdir -p "${zed_dir}/lib"
 rm -rf "${zed_dir}/lib/*"
 cp $(find_libs) "${zed_dir}/lib"
 
+# Install the pinned native WebRTC transport alongside the application so
+# dictation works without requiring users to install Chromium or an npm package.
+dictation_dir="${zed_dir}/share/codex-dictation"
+mkdir -p "$dictation_dir"
+cp script/codex-dictation/package{,-lock}.json "$dictation_dir/"
+npm ci --prefix "$dictation_dir" --omit=dev --no-audit --no-fund
+test -f "$dictation_dir/node_modules/@roamhq/wrtc/lib/index.js"
+
 # Icons
 mkdir -p "${zed_dir}/share/icons/hicolor/512x512/apps"
 cp "crates/zed/resources/app-icon$suffix.png" "${zed_dir}/share/icons/hicolor/512x512/apps/zed.png"
