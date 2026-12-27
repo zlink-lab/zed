@@ -3356,6 +3356,33 @@ impl ThreadView {
         }
     }
 
+    pub(crate) fn steer_from_remote(
+        &mut self,
+        turn_id: u64,
+        content: Vec<acp_v2::ContentBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<anyhow::Result<acp_thread::SteerOutcome>>> {
+        if self.is_loading_contents || self.steering_pending {
+            return None;
+        }
+        self.steering_pending = true;
+        cx.emit(AcpThreadViewEvent::Interacted);
+        cx.notify();
+        let operation = self
+            .thread
+            .update(cx, |thread, cx| thread.steer(turn_id, content, cx));
+        Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = operation.await;
+            this.update_in(cx, |this, window, cx| {
+                this.steering_pending = false;
+                this.send_queued_if_idle(window, cx);
+                cx.notify();
+            })?;
+            outcome
+        }))
+    }
+
     fn steer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(feature = "audio")]
         if self.voice_recording.is_some() {

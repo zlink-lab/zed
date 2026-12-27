@@ -246,6 +246,7 @@ impl ProbePermissions {
             "thread.queue.remove",
             "thread.edit_review",
             "thread.send",
+            "thread.send.steer",
             "thread.send.text_32k",
             "thread.cancel",
             "thread.subagents",
@@ -1550,6 +1551,7 @@ fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
                     "title": thread.title().map(|title| title.to_string()),
                     "status": format!("{:?}", thread.status()),
                     "current_turn_id": thread.current_turn_id(),
+                    "supports_steering": thread.connection().supports_steering(),
                     "active_request_id": active_request_id,
                     "active_request_entry_index": active_request_entry_index,
                     "had_error": thread.had_error(),
@@ -4988,13 +4990,15 @@ fn send_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Val
     let Some(text) = request.params.get("text").and_then(Value::as_str) else {
         return error(&request.request_id, "INVALID_REQUEST");
     };
-    let has_attachments = ["context_paths", "uploads", "upload_refs"].iter().any(|key| {
-        request
-            .params
-            .get(*key)
-            .and_then(Value::as_array)
-            .is_some_and(|values| !values.is_empty())
-    });
+    let has_attachments = ["context_paths", "uploads", "upload_refs"]
+        .iter()
+        .any(|key| {
+            request
+                .params
+                .get(*key)
+                .and_then(Value::as_array)
+                .is_some_and(|values| !values.is_empty())
+        });
     if (text.trim().is_empty() && !has_attachments) || text.len() > MAX_SEND_TEXT_BYTES {
         return error(&request.request_id, "INVALID_REQUEST");
     }
@@ -5043,6 +5047,9 @@ fn send_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Val
         .trim_start()
         .strip_prefix('/')
         .map(|rest| rest.split_whitespace().next().unwrap_or(""));
+    if request.params.get("steer_turn_id").is_some() && slash_name.is_some() {
+        return error(&request.request_id, "INVALID_REQUEST");
+    }
     let catalog = remote_command_catalog(&thread, &view, cx);
     let slash_text = text.trim_start().strip_prefix('/');
     let selected_command = slash_text.and_then(|input| {
@@ -5158,6 +5165,55 @@ fn send_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Val
     match uploads::upload_ref_content(request, &thread, state, cx) {
         Ok(attachments) => content.extend(attachments),
         Err(code) => return error(&request.request_id, code),
+    }
+    if let Some(expected_turn) = request.params.get("steer_turn_id") {
+        let Some(expected_turn) = expected_turn.as_u64() else {
+            return error(&request.request_id, "INVALID_REQUEST");
+        };
+        if selected_command.is_some() || slash_name.is_some() {
+            return error(&request.request_id, "INVALID_REQUEST");
+        }
+        if !thread.read(cx).connection().supports_steering() {
+            return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
+        }
+        if thread.read(cx).status() != ThreadStatus::Generating
+            || thread.read(cx).current_turn_id() != Some(expected_turn)
+        {
+            return error(&request.request_id, "TURN_EXPIRED");
+        }
+        if thread.read(cx).validate_prompt_content(&content).is_err() {
+            return error(&request.request_id, "INVALID_REQUEST");
+        }
+        let Some(Some(operation)) = cx.with_window(view.entity_id(), |window, cx| {
+            view.update(cx, |view, cx| {
+                view.steer_from_remote(expected_turn, content, window, cx)
+            })
+        }) else {
+            return error(&request.request_id, "BUSY");
+        };
+        state.submissions.borrow_mut().insert(
+            request.request_id.clone(),
+            SubmissionRecord {
+                thread_id: thread_id.to_string(),
+                payload_digest,
+                outcome: "pending",
+                queue_entry_id: None,
+            },
+        );
+        let state = cx.global::<ProbeGlobal>().0.clone();
+        let request_id = request.request_id.clone();
+        cx.spawn(async move |_cx| {
+            let outcome = match operation.await {
+                Ok(acp_thread::SteerOutcome::Injected) => "steered",
+                Ok(acp_thread::SteerOutcome::PromptRequired) => "not_sent",
+                Err(_) => "unknown",
+            };
+            if let Some(record) = state.submissions.borrow_mut().get_mut(&request_id) {
+                record.outcome = outcome;
+            }
+        })
+        .detach();
+        return send_result(&request.request_id, "pending", None);
     }
     if let Some(command) = selected_command
         .filter(|command| command.get("category").and_then(Value::as_str) == Some("skill"))
