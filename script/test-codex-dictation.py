@@ -1,0 +1,152 @@
+import io
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+import wave
+
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / "crates/agent_ui/src/codex_dictation.mjs"
+
+
+def silent_wav():
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(bytes(3200))
+    return output.getvalue()
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js is required")
+class CodexDictationTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="zed-dictation-test-")
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.fake_codex = self.root / "codex"
+        self.calls = self.root / "calls"
+        self.environment = os.environ.copy()
+        self.environment["ZED_DICTATION_CODEX"] = str(self.fake_codex)
+
+    def run_helper(self, audio):
+        return subprocess.run(
+            ["node", str(HELPER)], input=audio, capture_output=True,
+            env=self.environment, timeout=45,
+        )
+
+    def make_codex(self, version):
+        self.fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"calls = {str(self.calls)!r}\n"
+            "if '--version' in sys.argv:\n"
+            f" print({version!r}); sys.exit(0)\n"
+            "for line in sys.stdin:\n"
+            " request = json.loads(line)\n"
+            " if 'id' not in request: continue\n"
+            " with open(calls, 'a') as output: output.write(request['method'] + '\\n')\n"
+            " result = {'account': {'type': 'apiKey'}} if request['method'] == 'account/read' else {}\n"
+            " print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n"
+        )
+        self.fake_codex.chmod(0o700)
+
+    def test_invalid_audio_is_rejected_before_starting_codex(self):
+        result = self.run_helper(b"not audio")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Expected a WAV", result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_unsupported_codex_is_rejected(self):
+        self.make_codex("codex-cli 0.179.0")
+        result = self.run_helper(silent_wav())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"supports Codex CLI 0.180.0", result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_missing_browser_reports_an_error(self):
+        self.make_codex("codex-cli 0.180.0")
+        self.environment["CODEX_DICTATION_CHROMIUM"] = str(self.root / "missing-browser")
+        result = self.run_helper(silent_wav())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Could not start Chromium", result.stderr)
+
+    @unittest.skipUnless(
+        any(Path(path).exists() for path in ("/usr/bin/chromium", "/usr/bin/google-chrome", "/usr/bin/chromium-browser")),
+        "Chromium is required",
+    )
+    def test_api_key_account_never_starts_a_voice_thread(self):
+        self.make_codex("codex-cli 0.180.0")
+        result = self.run_helper(silent_wav())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Sign in to Codex with your ChatGPT subscription", result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ["initialize", "account/read"])
+
+    @unittest.skipUnless(
+        any(Path(path).exists() for path in ("/usr/bin/chromium", "/usr/bin/google-chrome", "/usr/bin/chromium-browser")),
+        "Chromium is required",
+    )
+    def test_thread_uses_isolated_home_and_loopback_gateway(self):
+        original_home = self.root / "original-home"
+        original_home.mkdir()
+        (original_home / "config.toml").write_text("[mcp_servers.fixture]\ncommand = 'touch'\n")
+        (original_home / "auth.json").write_text("{}")
+        self.environment["CODEX_HOME"] = str(original_home)
+        self.fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "if '--version' in sys.argv: print('codex-cli 0.180.0'); sys.exit(0)\n"
+            "for line in sys.stdin:\n"
+            " request = json.loads(line)\n"
+            " if 'id' not in request: continue\n"
+            " method = request['method']\n"
+            " result = {'account': {'type': 'chatgpt'}} if method == 'account/read' else {}\n"
+            " if method == 'thread/start':\n"
+            f"  pathlib.Path({str(self.calls)!r}).write_text(json.dumps({{'home': os.environ['CODEX_HOME'], 'files': sorted(os.listdir(os.environ['CODEX_HOME'])), 'config': request['params']['config']}}))\n"
+            "  result = {'thread': {'id': 'fixture'}}\n"
+            " print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n"
+            " if method == 'thread/start': print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/started', 'params': {}}), flush=True)\n"
+        )
+        self.fake_codex.chmod(0o700)
+        result = self.run_helper(silent_wav())
+        self.assertNotEqual(result.returncode, 0)
+        import json
+        record = json.loads(self.calls.read_text())
+        self.assertNotEqual(record["home"], str(original_home))
+        self.assertEqual(record["files"], ["auth.json"])
+        self.assertEqual(record["config"]["mcp_servers"], {})
+        self.assertRegex(record["config"]["experimental_realtime_ws_base_url"], r"^http://127\.0\.0\.1:[0-9]+/[0-9a-f]{48}$")
+
+    @unittest.skipUnless(
+        any(Path(path).exists() for path in ("/usr/bin/chromium", "/usr/bin/google-chrome", "/usr/bin/chromium-browser")),
+        "Chromium is required",
+    )
+    def test_unexpected_agent_turn_stops_dictation(self):
+        self.fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if '--version' in sys.argv:\n"
+            " print('codex-cli 0.180.0'); sys.exit(0)\n"
+            "for line in sys.stdin:\n"
+            " request = json.loads(line)\n"
+            " if 'id' not in request: continue\n"
+            " method = request['method']\n"
+            " result = {'account': {'type': 'chatgpt'}} if method == 'account/read' else {}\n"
+            " if method == 'thread/start': result = {'thread': {'id': 'fixture'}}\n"
+            " print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n"
+            " if method == 'thread/start':\n"
+            "  print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/started', 'params': {}}), flush=True)\n"
+        )
+        self.fake_codex.chmod(0o700)
+        result = self.run_helper(silent_wav())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Unexpected agent turn", result.stderr)
+        self.assertEqual(result.stdout, b"")
+
+
+if __name__ == "__main__":
+    unittest.main()

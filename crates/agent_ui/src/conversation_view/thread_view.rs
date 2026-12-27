@@ -801,6 +801,14 @@ pub struct ThreadView {
     voice_recording: Option<CaptureInput>,
     #[cfg(feature = "audio")]
     voice_generation: u64,
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    dictation_recording: Option<CaptureInput>,
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    dictation_generation: u64,
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    dictation_pending: bool,
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    dictation_text: Option<String>,
     pub add_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub thinking_effort_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub fast_mode_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1280,6 +1288,14 @@ impl ThreadView {
             voice_recording: None,
             #[cfg(feature = "audio")]
             voice_generation: 0,
+            #[cfg(all(feature = "audio", target_os = "linux"))]
+            dictation_recording: None,
+            #[cfg(all(feature = "audio", target_os = "linux"))]
+            dictation_generation: 0,
+            #[cfg(all(feature = "audio", target_os = "linux"))]
+            dictation_pending: false,
+            #[cfg(all(feature = "audio", target_os = "linux"))]
+            dictation_text: None,
             root_thread_id,
             session_id,
             parent_session_id,
@@ -2309,6 +2325,217 @@ impl ThreadView {
 
     // sending
 
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    fn dictation_codex_path(cx: &App) -> Option<std::path::PathBuf> {
+        use project::agent_server_store::{AllAgentServersSettings, CustomAgentServerSettings};
+        use std::os::unix::fs::PermissionsExt;
+
+        let configured = cx
+            .read_global(|settings: &SettingsStore, _| {
+                settings
+                    .get::<AllAgentServersSettings>(None)
+                    .get("codex-acp")
+                    .and_then(|agent| {
+                        match agent {
+                            CustomAgentServerSettings::Registry { env, .. } => {
+                                env.get("CODEX_PATH")
+                            }
+                            CustomAgentServerSettings::Custom { command, .. } => {
+                                command.env.as_ref().and_then(|env| env.get("CODEX_PATH"))
+                            }
+                        }
+                        .cloned()
+                    })
+            })
+            .or_else(|| std::env::var("CODEX_PATH").ok());
+        let executable = |path: &std::path::Path| {
+            std::fs::metadata(path).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        };
+        let resolve = |value: &std::ffi::OsStr| {
+            let path = std::path::PathBuf::from(value);
+            if path.components().count() > 1 || path.is_absolute() {
+                return executable(&path).then_some(path);
+            }
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(&path))
+                    .find(|path| executable(path))
+            })
+        };
+        if let Some(configured) = configured {
+            return resolve(configured.as_ref());
+        }
+        let bundled =
+            paths::external_agents_dir().join("registry/npx/codex-acp/node_modules/.bin/codex");
+        if executable(&bundled) {
+            Some(bundled)
+        } else {
+            resolve("codex".as_ref())
+        }
+    }
+
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    fn stop_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(recording) = self.dictation_recording.take() else {
+            return;
+        };
+        self.dictation_generation = self.dictation_generation.wrapping_add(1);
+        let wav = match recording.finish_wav() {
+            Ok(wav) => wav,
+            Err(error) => {
+                self.handle_thread_error(error, cx);
+                return;
+            }
+        };
+        let Some(codex_path) = Self::dictation_codex_path(cx) else {
+            self.handle_thread_error(anyhow!("Codex is not available in agent settings"), cx);
+            return;
+        };
+        self.dictation_pending = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = smol::unblock(move || -> anyhow::Result<String> {
+                use std::io::Write as _;
+                use std::process::{Command, Stdio};
+
+                let mut child = Command::new("node")
+                    .arg("--input-type=module")
+                    .arg("-e")
+                    .arg(include_str!("../codex_dictation.mjs"))
+                    .env("ZED_DICTATION_CODEX", codex_path)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .context("Could not start Node.js for Codex dictation")?;
+                let mut stdin = child
+                    .stdin
+                    .take()
+                    .context("Codex dictation input unavailable")?;
+                stdin
+                    .write_all(&wav)
+                    .context("Could not send audio to Codex dictation")?;
+                drop(stdin);
+                let output = child.wait_with_output().context("Codex dictation failed")?;
+                if !output.status.success() {
+                    let message = String::from_utf8_lossy(&output.stderr);
+                    anyhow::bail!("Codex dictation failed: {}", message.trim());
+                }
+                let text = String::from_utf8(output.stdout)
+                    .context("Codex dictation returned invalid text")?;
+                anyhow::ensure!(!text.trim().is_empty(), "Codex dictation returned no text");
+                Ok(text.trim().to_string())
+            })
+            .await;
+
+            this.update_in(cx, |this, window, cx| {
+                this.dictation_pending = false;
+                match result {
+                    Ok(text) => {
+                        if this.message_editor.read(cx).editor().read(cx).read_only(cx) {
+                            this.dictation_text = Some(text);
+                            this.handle_thread_error(
+                                anyhow!("The draft is read-only. Make it editable, then select Insert dictation."),
+                                cx,
+                            );
+                        } else {
+                            this.insert_dictation_text(&text, window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        // Voice-service errors may contain private request details.
+                        this.thread_error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    fn insert_dictation_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.message_editor.update(cx, |editor, cx| {
+            let draft = editor.text(cx);
+            let separator =
+                if draft.is_empty() || draft.chars().last().is_some_and(char::is_whitespace) {
+                    ""
+                } else {
+                    " "
+                };
+            editor.set_cursor_offset(draft.len(), window, cx);
+            editor.insert_text(&format!("{separator}{text}"), window, cx);
+        });
+    }
+
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dictation_recording.is_some() {
+            self.stop_dictation(window, cx);
+            return;
+        }
+        if (self.dictation_text.is_none() && Self::dictation_codex_path(cx).is_none())
+            || self.dictation_pending
+            || self.voice_recording.is_some()
+            || self.is_loading_contents
+            || self.message_editor.read(cx).editor().read(cx).read_only(cx)
+        {
+            return;
+        }
+        if let Some(text) = self.dictation_text.take() {
+            self.insert_dictation_text(&text, window, cx);
+            cx.notify();
+            return;
+        }
+        match CaptureInput::start_bounded(Duration::from_secs(180)) {
+            Ok(recording) => {
+                self.dictation_recording = Some(recording);
+                self.dictation_generation = self.dictation_generation.wrapping_add(1);
+                let generation = self.dictation_generation;
+                cx.spawn_in(window, async move |this, cx| {
+                    for second in 1..=180 {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let finished = this
+                            .update_in(cx, |this, window, cx| {
+                                if this.dictation_generation != generation {
+                                    return true;
+                                }
+                                if second == 180
+                                    || this
+                                        .dictation_recording
+                                        .as_ref()
+                                        .is_some_and(|recording| recording.is_full())
+                                {
+                                    this.stop_dictation(window, cx);
+                                    return true;
+                                }
+                                false
+                            })
+                            .unwrap_or(true);
+                        if finished {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+            }
+            Err(error) => self.handle_thread_error(error, cx),
+        }
+    }
+
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    fn dictation_blocks_send(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.dictation_recording.is_some() {
+            self.stop_dictation(window, cx);
+            return true;
+        }
+        self.dictation_pending
+    }
+
     fn clear_external_source_prompt_warning(&mut self, cx: &mut Context<Self>) {
         if self.show_external_source_prompt_warning {
             self.show_external_source_prompt_warning = false;
@@ -2335,6 +2562,10 @@ impl ThreadView {
 
     #[cfg(feature = "audio")]
     fn toggle_voice_recording(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if self.dictation_recording.is_some() || self.dictation_pending {
+            return;
+        }
         if self.voice_recording.is_some() {
             self.stop_voice_recording(cx);
             return;
@@ -2386,6 +2617,10 @@ impl ThreadView {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "audio", target_os = "linux"))]
+        if self.dictation_blocks_send(window, cx) {
+            return;
+        }
         #[cfg(feature = "audio")]
         if self.voice_recording.is_some() {
             self.stop_voice_recording(cx);
@@ -2849,6 +3084,10 @@ impl ThreadView {
     }
 
     pub fn interrupt_and_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "audio", target_os = "linux"))]
+        if self.dictation_blocks_send(window, cx) {
+            return;
+        }
         #[cfg(feature = "audio")]
         if self.voice_recording.is_some() {
             self.stop_voice_recording(cx);
@@ -3342,6 +3581,10 @@ impl ThreadView {
     }
 
     fn send_or_steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "audio", target_os = "linux"))]
+        if self.dictation_blocks_send(window, cx) {
+            return;
+        }
         let thread = self.thread.read(cx);
         if thread.status() == ThreadStatus::Generating
             && thread.connection().supports_steering()
@@ -3384,6 +3627,10 @@ impl ThreadView {
     }
 
     fn steer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "audio", target_os = "linux"))]
+        if self.dictation_blocks_send(window, cx) {
+            return;
+        }
         #[cfg(feature = "audio")]
         if self.voice_recording.is_some() {
             self.stop_voice_recording(cx);
@@ -3490,6 +3737,10 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(all(feature = "audio", target_os = "linux"))]
+        if self.dictation_blocks_send(window, cx) {
+            return;
+        }
         #[cfg(feature = "audio")]
         if self.voice_recording.is_some() {
             self.stop_voice_recording(cx);
@@ -6359,7 +6610,10 @@ impl ThreadView {
                                     .flex_wrap()
                                     .gap_0p5()
                                     .child(self.render_add_context_button(cx))
-                                    .children(self.render_voice_controls(cx))
+                                    .children(self.render_dictation_controls(cx))
+                                    .when(!cfg!(all(feature = "audio", target_os = "linux")) || self.message_editor.read(cx).has_audio(), |this| {
+                                        this.children(self.render_voice_controls(cx))
+                                    })
                                     .child(self.render_follow_toggle(cx))
                                     .children(self.render_fast_mode_control(cx))
                                     .children(self.render_thinking_control(cx)),
@@ -7423,6 +7677,56 @@ impl ThreadView {
             .anchor(gpui::Anchor::BottomLeft)
     }
 
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    fn render_dictation_controls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let recording = self.dictation_recording.is_some();
+        let codex_available = Self::dictation_codex_path(cx).is_some();
+        let disabled = (self.dictation_text.is_none() && !codex_available)
+            || self.dictation_pending
+            || self.voice_recording.is_some()
+            || self.is_loading_contents
+            || self.message_editor.read(cx).editor().read(cx).read_only(cx);
+        Some(
+            h_flex()
+                .gap_0p5()
+                .child(
+                    IconButton::new(
+                        "codex-dictation",
+                        if recording {
+                            IconName::Stop
+                        } else {
+                            IconName::Mic
+                        },
+                    )
+                    .icon_color(if recording {
+                        Color::Error
+                    } else {
+                        Color::Muted
+                    })
+                    .disabled(disabled && !recording)
+                    .tooltip(Tooltip::text(if recording {
+                        "Stop dictation"
+                    } else if self.dictation_text.is_some() {
+                        "Insert dictation"
+                    } else if !codex_available {
+                        "Codex is not available in agent settings"
+                    } else {
+                        "Dictate using your Codex ChatGPT login. Audio is sent to OpenAI."
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_dictation(window, cx))),
+                )
+                .when(self.dictation_pending, |this| {
+                    this.child(Label::new("Transcribing…").size(LabelSize::Small))
+                })
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(all(feature = "audio", target_os = "linux")))]
+    fn render_dictation_controls(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
     #[cfg(feature = "audio")]
     fn render_voice_controls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let recording = self.voice_recording.is_some();
@@ -7437,6 +7741,8 @@ impl ThreadView {
             || has_audio
             || self.is_loading_contents
             || self.message_editor.read(cx).editor().read(cx).read_only(cx);
+        #[cfg(target_os = "linux")]
+        let disabled = disabled || self.dictation_recording.is_some() || self.dictation_pending;
         Some(
             h_flex()
                 .gap_0p5()
@@ -7494,6 +7800,10 @@ impl ThreadView {
         let message_editor = self.message_editor.read(cx);
         let is_editor_empty = message_editor.is_empty(cx);
         let focus_handle = message_editor.focus_handle(cx);
+        #[cfg(all(feature = "audio", target_os = "linux"))]
+        let dictation_pending = self.dictation_pending || self.dictation_recording.is_some();
+        #[cfg(not(all(feature = "audio", target_os = "linux")))]
+        let dictation_pending = false;
 
         let is_generating = self.thread.read(cx).status() == ThreadStatus::Generating;
         let is_unconfirmed = self.thread.read(cx).status() == ThreadStatus::Unconfirmed;
@@ -7532,7 +7842,7 @@ impl ThreadView {
             IconButton::new("send-message", send_icon)
                 .style(ButtonStyle::Filled)
                 .map(|this| {
-                    if is_editor_empty && !is_generating {
+                    if dictation_pending || (is_editor_empty && !is_generating) {
                         this.disabled(true).icon_color(Color::Muted)
                     } else {
                         this.icon_color(Color::Accent)
