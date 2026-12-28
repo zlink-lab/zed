@@ -85,6 +85,96 @@ class CodexDictationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"Native WebRTC is unavailable", result.stderr)
 
+    def make_voice_fixture(self):
+        self.fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, socket, sys, urllib.parse\n"
+            "if '--version' in sys.argv: print('codex-cli 0.180.0'); sys.exit(0)\n"
+            "connection = None\n"
+            "for line in sys.stdin:\n"
+            " request = json.loads(line)\n"
+            " if 'id' not in request: continue\n"
+            " method = request['method']\n"
+            " result = {'account': {'type': 'chatgpt'}} if method == 'account/read' else {}\n"
+            " if method == 'thread/start':\n"
+            "  url = urllib.parse.urlparse(request['params']['config']['experimental_realtime_ws_base_url'])\n"
+            "  connection = socket.create_connection((url.hostname, url.port))\n"
+            "  connection.sendall(('GET ' + url.path + '/fixture HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n\\r\\n').encode())\n"
+            "  connection.recv(4096)\n"
+            "  result = {'thread': {'id': 'fixture'}}\n"
+            " print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n"
+            " if method == 'thread/realtime/start': print(json.dumps({'jsonrpc': '2.0', 'method': 'thread/realtime/sdp', 'params': {'sdp': 'answer'}}), flush=True)\n"
+        )
+        self.fake_codex.chmod(0o700)
+        module = self.root / "webrtc.cjs"
+        audio_marker = self.root / "audio-received"
+        module.write_text(
+            "const fs = require('fs');\n"
+            "let channel;\n"
+            "class Peer { constructor() { this.iceGatheringState='complete'; this.localDescription={sdp:'offer'}; }\n"
+            "addTrack() {} createDataChannel() { channel={readyState:'open', send() { channel.onmessage({data:JSON.stringify({type:'input_transcript.added',item:{id:'1',text:'fixture'}})}); channel.onmessage({data:JSON.stringify({type:'session.closed'})}); }}; return channel; }\n"
+            "async createOffer() { return {}; } async setLocalDescription() {} async setRemoteDescription() { channel.onmessage({data:JSON.stringify({type:'session.started'})}); } close() {} }\n"
+            f"class Source {{ createTrack() {{ return {{stop() {{}}}}; }} onData() {{ fs.writeFileSync({str(audio_marker)!r}, 'received'); }} }}\n"
+            "module.exports = { RTCPeerConnection: Peer, nonstandard: { RTCAudioSource: Source } };\n"
+        )
+        self.environment["ZED_DICTATION_WEBRTC_MODULE"] = str(module)
+        return audio_marker
+
+    def test_stream_delivers_audio_before_stop(self):
+        import time
+        audio_marker = self.make_voice_fixture()
+        process = subprocess.Popen(
+            ["node", str(HELPER), "--stream-pcm"], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.environment,
+        )
+        try:
+            process.stdin.write(bytes(320))
+            process.stdin.flush()
+            deadline = time.monotonic() + 10
+            while not audio_marker.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(audio_marker.exists(), "Audio was not transmitted while recording")
+            process.stdin.close()
+            process.stdin = None
+            stdout, stderr = process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 0, stderr.decode())
+            self.assertEqual(stdout.strip(), b"fixture")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            if process.stdin:
+                process.stdin.close()
+            process.stdout.close()
+            process.stderr.close()
+
+    def test_wav_is_transcribed_after_recording(self):
+        audio_marker = self.make_voice_fixture()
+        result = self.run_helper(silent_wav())
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(result.stdout.strip(), b"fixture")
+        self.assertTrue(audio_marker.exists())
+
+    @unittest.skipUnless(WEBRTC.exists(), "Native WebRTC is required")
+    def test_stream_starts_before_recording_ends(self):
+        self.make_codex("codex-cli 0.180.0")
+        process = subprocess.Popen(
+            ["node", str(HELPER), "--stream-pcm"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=self.environment,
+        )
+        try:
+            process.wait(timeout=15)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertIn(b"Sign in to Codex", process.stderr.read())
+            self.assertEqual(self.calls.read_text().splitlines(), ["initialize", "account/read"])
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                stream.close()
+
     @unittest.skipUnless(
         WEBRTC.exists(),
         "Native WebRTC is required",

@@ -71,6 +71,10 @@ impl CaptureInput {
         })
     }
 
+    pub fn sample_buffer(&self) -> Arc<Mutex<Vec<i16>>> {
+        self.samples.clone()
+    }
+
     pub fn is_full(&self) -> bool {
         self.max_samples.is_some_and(|max| {
             self.samples

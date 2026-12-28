@@ -8,41 +8,45 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { tmpdir, homedir } from "node:os";
 
-const chunks = [];
-let inputSize = 0;
-for await (const chunk of process.stdin) {
-  inputSize += chunk.length;
-  if (inputSize > 20 * 1024 * 1024) {
-    console.error("Audio exceeds the recording limit.");
+const streaming = process.argv.includes("--stream-pcm");
+let wavBytes;
+if (!streaming) {
+  const chunks = [];
+  let inputSize = 0;
+  for await (const chunk of process.stdin) {
+    inputSize += chunk.length;
+    if (inputSize > 20 * 1024 * 1024) {
+      console.error("Audio exceeds the recording limit.");
+      process.exit(2);
+    }
+    chunks.push(chunk);
+  }
+  wavBytes = Buffer.concat(chunks);
+  if (
+    wavBytes.length > 20 * 1024 * 1024 ||
+    wavBytes.length < 44 ||
+    wavBytes.toString("ascii", 0, 4) !== "RIFF" ||
+    wavBytes.toString("ascii", 8, 12) !== "WAVE"
+  ) {
+    console.error("Expected a WAV file smaller than 20 MiB.");
     process.exit(2);
   }
-  chunks.push(chunk);
-}
-const wavBytes = Buffer.concat(chunks);
-if (
-  wavBytes.length > 20 * 1024 * 1024 ||
-  wavBytes.length < 44 ||
-  wavBytes.toString("ascii", 0, 4) !== "RIFF" ||
-  wavBytes.toString("ascii", 8, 12) !== "WAVE"
-) {
-  console.error("Expected a WAV file smaller than 20 MiB.");
-  process.exit(2);
-}
-if (
-  wavBytes.toString("ascii", 12, 16) !== "fmt " ||
-  wavBytes.readUInt32LE(16) !== 16 ||
-  wavBytes.readUInt16LE(20) !== 1 ||
-  wavBytes.readUInt16LE(22) !== 1 ||
-  wavBytes.readUInt32LE(24) !== 16000 ||
-  wavBytes.readUInt16LE(34) !== 16 ||
-  wavBytes.toString("ascii", 36, 40) !== "data" ||
-  wavBytes.readUInt32LE(40) !== wavBytes.length - 44 ||
-  wavBytes.length <= 44 ||
-  (wavBytes.length - 44) % 2 !== 0 ||
-  wavBytes.length - 44 > 180 * 16000 * 2
-) {
-  console.error("Expected a 16 kHz mono PCM WAV recording up to three minutes.");
-  process.exit(2);
+  if (
+    wavBytes.toString("ascii", 12, 16) !== "fmt " ||
+    wavBytes.readUInt32LE(16) !== 16 ||
+    wavBytes.readUInt16LE(20) !== 1 ||
+    wavBytes.readUInt16LE(22) !== 1 ||
+    wavBytes.readUInt32LE(24) !== 16000 ||
+    wavBytes.readUInt16LE(34) !== 16 ||
+    wavBytes.toString("ascii", 36, 40) !== "data" ||
+    wavBytes.readUInt32LE(40) !== wavBytes.length - 44 ||
+    wavBytes.length <= 44 ||
+    (wavBytes.length - 44) % 2 !== 0 ||
+    wavBytes.length - 44 > 180 * 16000 * 2
+  ) {
+    console.error("Expected a 16 kHz mono PCM WAV recording up to three minutes.");
+    process.exit(2);
+  }
 }
 const codexPath = process.env.ZED_DICTATION_CODEX;
 if (!codexPath) {
@@ -271,19 +275,36 @@ try {
     await sleep(100);
   }
   if (!ready) throw Error("WebRTC data channel or session did not become ready");
-  const data = wavBytes.subarray(44);
-  for (let offset = 0; offset < data.length; offset += 320) {
+  async function sendAudio(data) {
     if (processError) throw Error(processError);
     if (gatewaySockets.size === 0) throw Error("Dictation gateway disconnected");
     if (events.some((event) => ["thread/realtime/error", "thread/realtime/closed"].includes(event.method))) {
       throw Error("Codex voice session ended during recording.");
     }
     const samples = new Int16Array(160);
-    for (let i = 0; i < 160 && offset + i * 2 + 1 < data.length; i++) {
-      samples[i] = data.readInt16LE(offset + i * 2);
-    }
+    for (let i = 0; i < 160 && i * 2 + 1 < data.length; i++) samples[i] = data.readInt16LE(i * 2);
     source.onData({ samples, sampleRate: 16000, bitsPerSample: 16, channelCount: 1, numberOfFrames: 160 });
     await sleep(10);
+  }
+  if (streaming) {
+    let pendingAudio = Buffer.alloc(0);
+    let inputSize = 0;
+    for await (const chunk of process.stdin) {
+      inputSize += chunk.length;
+      if (inputSize > 180 * 16000 * 2) throw Error("Audio exceeds the recording limit.");
+      pendingAudio = Buffer.concat([pendingAudio, chunk]);
+      while (pendingAudio.length >= 320) {
+        await sendAudio(pendingAudio.subarray(0, 320));
+        pendingAudio = pendingAudio.subarray(320);
+      }
+    }
+    if (!inputSize || inputSize % 2) throw Error("Invalid PCM recording.");
+    if (pendingAudio.length) await sendAudio(pendingAudio);
+  } else {
+    const data = wavBytes.subarray(44);
+    for (let offset = 0; offset < data.length; offset += 320) {
+      await sendAudio(data.subarray(offset, offset + 320));
+    }
   }
   await sleep(4000);
   channel.send(JSON.stringify({ type: "session.close" }));

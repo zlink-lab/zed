@@ -808,6 +808,12 @@ pub struct ThreadView {
     #[cfg(all(feature = "audio", target_os = "linux"))]
     dictation_pending: bool,
     #[cfg(all(feature = "audio", target_os = "linux"))]
+    dictation_stop: Option<async_channel::Sender<()>>,
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    dictation_auto_send: Option<Task<()>>,
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    dictation_auto_send_version: Option<(gpui::EntityId, clock::Global)>,
+    #[cfg(all(feature = "audio", target_os = "linux"))]
     dictation_text: Option<String>,
     pub add_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub thinking_effort_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1177,7 +1183,7 @@ impl ThreadView {
                 editor.set_text(initial_title, window, cx);
                 editor
             });
-            let version = Self::title_editor_version(editor.read(cx), cx);
+            let version = Self::editor_buffer_version(editor.read(cx), cx);
             subscriptions.push(cx.subscribe_in(&editor, window, Self::handle_title_editor_event));
             (editor, version)
         };
@@ -1294,6 +1300,12 @@ impl ThreadView {
             dictation_generation: 0,
             #[cfg(all(feature = "audio", target_os = "linux"))]
             dictation_pending: false,
+            #[cfg(all(feature = "audio", target_os = "linux"))]
+            dictation_stop: None,
+            #[cfg(all(feature = "audio", target_os = "linux"))]
+            dictation_auto_send: None,
+            #[cfg(all(feature = "audio", target_os = "linux"))]
+            dictation_auto_send_version: None,
             #[cfg(all(feature = "audio", target_os = "linux"))]
             dictation_text: None,
             root_thread_id,
@@ -1482,7 +1494,20 @@ impl ThreadView {
                 self.run_local_command(*command, window, cx);
             }
             MessageEditorEvent::InputAttempted { .. } => {}
-            MessageEditorEvent::Edited => cx.notify(),
+            MessageEditorEvent::Edited => {
+                #[cfg(all(feature = "audio", target_os = "linux"))]
+                {
+                    let editor = self.message_editor.read(cx).editor().read(cx);
+                    if self.dictation_auto_send_version.is_some()
+                        && Self::editor_buffer_version(editor, cx)
+                            != self.dictation_auto_send_version
+                    {
+                        self.dictation_auto_send = None;
+                        self.dictation_auto_send_version = None;
+                    }
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -2377,24 +2402,31 @@ impl ThreadView {
     }
 
     #[cfg(all(feature = "audio", target_os = "linux"))]
-    fn stop_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn stop_dictation(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(recording) = self.dictation_recording.take() else {
             return;
         };
-        self.dictation_generation = self.dictation_generation.wrapping_add(1);
-        let wav = match recording.finish_wav() {
-            Ok(wav) => wav,
-            Err(error) => {
-                self.handle_thread_error(error, cx);
-                return;
-            }
-        };
+        drop(recording);
+        self.dictation_pending = true;
+        self.dictation_stop.take();
+        cx.notify();
+    }
+
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    fn run_dictation(
+        &mut self,
+        recording: &CaptureInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(codex_path) = Self::dictation_codex_path(cx) else {
             self.handle_thread_error(anyhow!("Codex is not available in agent settings"), cx);
-            return;
+            return false;
         };
-        self.dictation_pending = true;
-        cx.notify();
+        let samples = recording.sample_buffer();
+        let (stop_sender, stop_receiver) = async_channel::bounded::<()>(1);
+        self.dictation_stop = Some(stop_sender);
+        let generation = self.dictation_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = smol::unblock(move || -> anyhow::Result<String> {
                 use std::io::Write as _;
@@ -2413,25 +2445,40 @@ impl ThreadView {
                 let mut child = command.arg("--input-type=module")
                     .arg("-e")
                     .arg(include_str!("../codex_dictation.mjs"))
+                    .arg("--")
+                    .arg("--stream-pcm")
                     .env("ZED_DICTATION_CODEX", codex_path)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
                     .context("Could not start Node.js for Codex dictation")?;
-                let mut stdin = child
-                    .stdin
-                    .take()
-                    .context("Codex dictation input unavailable")?;
-                stdin
-                    .write_all(&wav)
-                    .context("Could not send audio to Codex dictation")?;
+                let mut stdin = child.stdin.take().context("Codex dictation input unavailable")?;
+                let mut offset = 0;
+                let transfer = (|| -> anyhow::Result<()> {
+                    loop {
+                        if child.try_wait().context("Could not check Codex dictation process")?.is_some() { break; }
+                        let stopped = stop_receiver.is_closed();
+                        let audio = {
+                            let samples = samples.lock().map_err(|_| anyhow!("Microphone buffer unavailable"))?;
+                            let audio = samples.get(offset..).context("Microphone buffer changed")?.iter().flat_map(|sample| sample.to_le_bytes()).collect::<Vec<_>>();
+                            offset = samples.len();
+                            audio
+                        };
+                        stdin.write_all(&audio).context("Could not send audio to Codex dictation")?;
+                        if stopped { break; }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(())
+                })();
                 drop(stdin);
+                if transfer.is_err() { child.kill().log_err(); }
                 let output = child.wait_with_output().context("Codex dictation failed")?;
                 if !output.status.success() {
                     let message = String::from_utf8_lossy(&output.stderr);
                     anyhow::bail!("Codex dictation failed: {}", message.trim());
                 }
+                transfer?;
                 let text = String::from_utf8(output.stdout)
                     .context("Codex dictation returned invalid text")?;
                 anyhow::ensure!(!text.trim().is_empty(), "Codex dictation returned no text");
@@ -2440,6 +2487,9 @@ impl ThreadView {
             .await;
 
             this.update_in(cx, |this, window, cx| {
+                if this.dictation_generation != generation { return; }
+                this.dictation_recording.take();
+                this.dictation_stop.take();
                 this.dictation_pending = false;
                 match result {
                     Ok(text) => {
@@ -2463,6 +2513,7 @@ impl ThreadView {
             .log_err();
         })
         .detach();
+        true
     }
 
     #[cfg(all(feature = "audio", target_os = "linux"))]
@@ -2478,6 +2529,37 @@ impl ThreadView {
             editor.set_cursor_offset(draft.len(), window, cx);
             editor.insert_text(&format!("{separator}{text}"), window, cx);
         });
+        let Some(version) =
+            Self::editor_buffer_version(self.message_editor.read(cx).editor().read(cx), cx)
+        else {
+            return;
+        };
+        let draft = self.message_editor.read(cx).text(cx);
+        self.dictation_auto_send_version = Some(version.clone());
+        self.dictation_auto_send = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(30))
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if Self::editor_buffer_version(this.message_editor.read(cx).editor().read(cx), cx)
+                    == Some(version)
+                    && this.message_editor.read(cx).text(cx) == draft
+                    && !draft.trim().is_empty()
+                    && !this.message_editor.read(cx).has_audio()
+                    && !this.show_external_source_prompt_warning
+                    && !this.is_loading_contents
+                    && this.dictation_recording.is_none()
+                    && !this.dictation_pending
+                    && !this.message_editor.read(cx).editor().read(cx).read_only(cx)
+                {
+                    this.send(window, cx);
+                }
+                this.dictation_auto_send = None;
+                this.dictation_auto_send_version = None;
+                cx.notify();
+            })
+            .log_err();
+        }));
     }
 
     #[cfg(all(feature = "audio", target_os = "linux"))]
@@ -2501,8 +2583,13 @@ impl ThreadView {
         }
         match CaptureInput::start_bounded(Duration::from_secs(180)) {
             Ok(recording) => {
-                self.dictation_recording = Some(recording);
+                self.dictation_auto_send = None;
+                self.dictation_auto_send_version = None;
                 self.dictation_generation = self.dictation_generation.wrapping_add(1);
+                if !self.run_dictation(&recording, window, cx) {
+                    return;
+                }
+                self.dictation_recording = Some(recording);
                 let generation = self.dictation_generation;
                 cx.spawn_in(window, async move |this, cx| {
                     for second in 1..=180 {
@@ -2626,6 +2713,11 @@ impl ThreadView {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "audio", target_os = "linux"))]
+        {
+            self.dictation_auto_send = None;
+            self.dictation_auto_send_version = None;
+        }
         #[cfg(all(feature = "audio", target_os = "linux"))]
         if self.dictation_blocks_send(window, cx) {
             return;
@@ -3093,6 +3185,11 @@ impl ThreadView {
     }
 
     pub fn interrupt_and_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "audio", target_os = "linux"))]
+        {
+            self.dictation_auto_send = None;
+            self.dictation_auto_send_version = None;
+        }
         #[cfg(all(feature = "audio", target_os = "linux"))]
         if self.dictation_blocks_send(window, cx) {
             return;
@@ -3590,6 +3687,11 @@ impl ThreadView {
     }
 
     fn send_or_steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "audio", target_os = "linux"))]
+        {
+            self.dictation_auto_send = None;
+            self.dictation_auto_send_version = None;
+        }
         #[cfg(all(feature = "audio", target_os = "linux"))]
         if self.dictation_blocks_send(window, cx) {
             return;
@@ -4205,7 +4307,7 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn title_editor_version(editor: &Editor, cx: &App) -> Option<(gpui::EntityId, clock::Global)> {
+    fn editor_buffer_version(editor: &Editor, cx: &App) -> Option<(gpui::EntityId, clock::Global)> {
         editor
             .buffer()
             .read(cx)
@@ -4224,7 +4326,7 @@ impl ThreadView {
         }
         self.title_editor_sync_version = self.title_editor.update(cx, |editor, cx| {
             editor.set_text(title, window, cx);
-            Self::title_editor_version(editor, cx)
+            Self::editor_buffer_version(editor, cx)
         });
     }
 
@@ -4242,7 +4344,7 @@ impl ThreadView {
                 }
 
                 // BufferEdited has no origin; equal text can still be an explicit user rename.
-                let version = Self::title_editor_version(title_editor.read(cx), cx);
+                let version = Self::editor_buffer_version(title_editor.read(cx), cx);
                 if version.is_some() && version == self.title_editor_sync_version {
                     return;
                 }
@@ -7726,6 +7828,20 @@ impl ThreadView {
                 )
                 .when(self.dictation_pending, |this| {
                     this.child(Label::new("Transcribing…").size(LabelSize::Small))
+                })
+                .when(self.dictation_auto_send.is_some(), |this| {
+                    this.child(
+                        Label::new("Sending in 30 seconds unless edited").size(LabelSize::Small),
+                    )
+                    .child(
+                        Button::new("cancel-dictation-auto-send", "Cancel").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.dictation_auto_send = None;
+                                this.dictation_auto_send_version = None;
+                                cx.notify();
+                            },
+                        )),
+                    )
                 })
                 .into_any_element(),
         )
@@ -15814,6 +15930,70 @@ mod tests {
     use util::path;
     use util::paths::PathStyle;
     use workspace::MultiWorkspace;
+
+    #[cfg(all(feature = "audio", target_os = "linux"))]
+    #[gpui::test]
+    async fn dictation_auto_send_requires_an_unchanged_draft(cx: &mut gpui::TestAppContext) {
+        crate::test_support::init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            crate::thread_metadata_store::ThreadMetadataStore::init_global(cx);
+            prompt_store::init(cx);
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |workspace, _| workspace.workspace().clone())
+            .unwrap();
+        workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+        let cx = &mut gpui::VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| crate::AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        crate::test_support::open_draft_with_connection(
+            &panel,
+            acp_thread::StubAgentConnection::new(),
+            cx,
+        );
+        let view = panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        view.update_in(cx, |view, window, cx| {
+            view.insert_dictation_text("test prompt", window, cx)
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.dictation_auto_send.is_some()));
+        cx.executor().advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.message_editor.read(cx).text(cx)),
+            ""
+        );
+        view.update_in(cx, |view, window, cx| {
+            view.insert_dictation_text("second prompt", window, cx)
+        });
+        cx.run_until_parked();
+        let editor = view.read_with(cx, |view, _| view.message_editor.clone());
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("changed", window, cx)
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("second prompt", window, cx)
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.dictation_auto_send.is_none()));
+        cx.executor().advance_clock(Duration::from_secs(31));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.message_editor.read(cx).text(cx)),
+            "second prompt"
+        );
+    }
 
     #[test]
     fn test_reported_activity_completion_status() {
