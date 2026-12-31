@@ -6,6 +6,7 @@
 
 use std::time::Instant;
 
+use collections::HashSet;
 use project::AgentId;
 
 use super::workspaces::{self, open_workspaces};
@@ -192,7 +193,7 @@ fn start_scan(
 
     // One open project per host: its agents see every session stored on that machine.
     let mut sources = Vec::new();
-    let mut covered = HashSet::new();
+    let mut covered = HashSet::default();
     for workspace in open_workspaces(cx) {
         let workspace = workspace.read(cx);
         let project = workspace.project().read(cx);
