@@ -14,10 +14,7 @@ use remote::{ConnectionIdentifier, RemoteClient, RemoteConnectionOptions, Remote
 use semver::Version;
 use settings::Settings;
 use theme_settings::ThemeSettings;
-use ui::{
-    ActiveTheme, CommonAnimationExt, Context, InteractiveElement, KeyBinding, ListItem, Tooltip,
-    prelude::*,
-};
+use ui::{ActiveTheme, CommonAnimationExt, Context, InteractiveElement, Tooltip, prelude::*};
 use ui_input::{ERASED_EDITOR_FACTORY, ErasedEditor};
 use workspace::{DismissDecision, ModalView, Workspace};
 
@@ -46,6 +43,7 @@ impl Drop for RemoteConnectionPrompt {
 
 pub struct RemoteConnectionModal {
     pub prompt: Entity<RemoteConnectionPrompt>,
+    connection_options: RemoteConnectionOptions,
     paths: Vec<PathBuf>,
     finished: bool,
 }
@@ -270,8 +268,18 @@ impl RemoteConnectionModal {
                 )
             }),
             finished: false,
+            connection_options: connection_options.clone(),
             paths,
         }
+    }
+
+    pub fn connection_options(&self) -> &RemoteConnectionOptions {
+        &self.connection_options
+    }
+
+    /// The paths being opened; empty when they are not known yet.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
@@ -367,21 +375,16 @@ impl Render for RemoteConnectionModal {
         let is_wsl = self.prompt.read(cx).is_wsl;
         let is_devcontainer = self.prompt.read(cx).is_devcontainer;
 
-        let theme = cx.theme().clone();
-        let body_color = theme.colors().editor_background;
-
         v_flex()
-            .elevation_3(cx)
-            .w(rems(34.))
-            .border_1()
-            .border_color(theme.colors().border)
+            .w_full()
+            .pb_1()
             .key_context("SshConnectionModal")
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::confirm))
             .child(
                 SshConnectionHeader {
-                    paths: self.paths.clone(),
+                    paths: Vec::new(),
                     connection_string,
                     nickname,
                     is_wsl,
@@ -389,25 +392,11 @@ impl Render for RemoteConnectionModal {
                 }
                 .render(window, cx),
             )
+            .child(self.prompt.clone())
             .child(
-                div()
-                    .w_full()
-                    .bg(body_color)
-                    .border_y_1()
-                    .border_color(theme.colors().border_variant)
-                    .child(self.prompt.clone()),
-            )
-            .child(
-                div().w_full().py_1().child(
-                    ListItem::new("li-devcontainer-go-back")
-                        .inset(true)
-                        .spacing(ui::ListItemSpacing::Sparse)
-                        .start_slot(Icon::new(IconName::Close).color(Color::Muted))
-                        .child(Label::new("Cancel"))
-                        .end_slot(
-                            KeyBinding::for_action_in(&menu::Cancel, &self.focus_handle(cx), cx)
-                                .size(rems_from_px(12_f32)),
-                        )
+                h_flex().w_full().px_2().justify_end().child(
+                    Button::new("cancel-remote-connection", "Cancel")
+                        .label_size(LabelSize::Small)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.dismiss(&menu::Cancel, window, cx);
                         })),
@@ -425,16 +414,14 @@ impl Focusable for RemoteConnectionModal {
 impl EventEmitter<DismissEvent> for RemoteConnectionModal {}
 
 impl ModalView for RemoteConnectionModal {
+    const NON_BLOCKING: bool = true;
+
     fn on_before_dismiss(
         &mut self,
         _window: &mut Window,
         _: &mut Context<Self>,
     ) -> DismissDecision {
         DismissDecision::Dismiss(self.finished)
-    }
-
-    fn fade_out_background(&self) -> bool {
-        true
     }
 }
 

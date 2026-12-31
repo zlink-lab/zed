@@ -2,9 +2,9 @@ use anyhow::{Context as _, Result};
 use fs::Fs;
 
 use gpui::{
-    AnyView, App, Context, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity, Window,
-    WindowId, actions, deferred, px,
+    AnyElement, AnyView, App, Context, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity,
+    Window, WindowId, actions, deferred, px,
 };
 pub use project::ProjectGroupKey;
 use project::{DisableAiSettings, Project};
@@ -127,6 +127,16 @@ pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
     fn is_threads_list_view_active(&self) -> bool {
         true
     }
+    /// Whether the sidebar draws this non-blocking view itself, next to the project it is
+    /// about. Otherwise the window shows it in its bottom left corner.
+    fn shows_status_view(
+        &self,
+        _multi_workspace: &MultiWorkspace,
+        _view: EntityId,
+        _cx: &App,
+    ) -> bool {
+        false
+    }
     /// Makes focus reset back to the search editor upon toggling the sidebar from outside
     fn prepare_for_focus(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
     /// Opens or cycles the thread switcher popup.
@@ -173,6 +183,8 @@ pub trait SidebarHandle: 'static + Send + Sync {
     fn cycle_thread(&self, forward: bool, window: &mut Window, cx: &mut App);
 
     fn is_threads_list_view_active(&self, cx: &App) -> bool;
+    fn shows_status_view(&self, multi_workspace: &MultiWorkspace, view: EntityId, cx: &App)
+    -> bool;
 
     fn side(&self, cx: &App) -> SidebarSide;
     fn serialized_state(&self, cx: &App) -> Option<String>;
@@ -247,6 +259,15 @@ impl<T: Sidebar> SidebarHandle for Entity<T> {
                 this.cycle_thread(forward, window, cx);
             });
         });
+    }
+
+    fn shows_status_view(
+        &self,
+        multi_workspace: &MultiWorkspace,
+        view: EntityId,
+        cx: &App,
+    ) -> bool {
+        self.read(cx).shows_status_view(multi_workspace, view, cx)
     }
 
     fn is_threads_list_view_active(&self, cx: &App) -> bool {
@@ -2063,6 +2084,39 @@ impl MultiWorkspace {
     }
 }
 
+impl MultiWorkspace {
+    fn render_status_corner(&self, cx: &App) -> Option<AnyElement> {
+        let view = self
+            .workspace()
+            .read(cx)
+            .modal_layer
+            .read(cx)
+            .status_view()?;
+        let shown_in_sidebar = self.sidebar_open()
+            && self
+                .sidebar
+                .as_ref()
+                .is_some_and(|sidebar| sidebar.shows_status_view(self, view.entity_id(), cx));
+        if shown_in_sidebar {
+            return None;
+        }
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .left_2()
+                    .bottom_10()
+                    .w(rems(22.))
+                    .elevation_3(cx)
+                    .occlude()
+                    .child(view),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+}
+
 impl Render for MultiWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let multi_workspace_enabled = self.multi_workspace_enabled(cx);
@@ -2249,6 +2303,7 @@ impl Render for MultiWorkspace {
                         .child(self.workspace().clone()),
                 )
                 .children(right_sidebar)
+                .children(self.render_status_corner(cx))
                 .child(self.workspace().read(cx).modal_layer.clone())
                 .children(self.sidebar_overlay.as_ref().map(|view| {
                     deferred(div().absolute().size_full().inset_0().occlude().child(

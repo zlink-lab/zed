@@ -8,7 +8,7 @@ use gpui::{
 use project::project_settings::ProjectSettings;
 use remote::RemoteConnectionOptions;
 use settings::Settings;
-use ui::{ElevationIndex, Modal, ModalFooter, ModalHeader, Section, prelude::*};
+use ui::prelude::*;
 use util::ResultExt as _;
 use workspace::{ModalView, MultiWorkspace, Workspace};
 
@@ -47,15 +47,14 @@ impl Focusable for DisconnectedOverlay {
     }
 }
 impl ModalView for DisconnectedOverlay {
+    const NON_BLOCKING: bool = true;
+
     fn on_before_dismiss(
         &mut self,
         _window: &mut Window,
         _: &mut Context<Self>,
     ) -> workspace::DismissDecision {
         workspace::DismissDecision::Dismiss(self.finished)
-    }
-    fn fade_out_background(&self) -> bool {
-        true
     }
 }
 
@@ -237,44 +236,46 @@ impl Render for DisconnectedOverlay {
             }
         };
 
-        div()
+        v_flex()
             .track_focus(&self.focus_handle(cx))
-            .elevation_3(cx)
             .on_action(cx.listener(Self::cancel))
-            .occlude()
-            .w(rems(24.))
-            .max_h(rems(40.))
+            .w_full()
+            .p_2()
+            .gap_1()
             .child(
-                Modal::new("disconnected", None)
-                    .header(
-                        ModalHeader::new()
-                            .show_dismiss_button(true)
-                            .child(Headline::new("Disconnected").size(HeadlineSize::Small)),
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Icon::new(IconName::Warning)
+                            .size(IconSize::Small)
+                            .color(Color::Warning),
                     )
-                    .section(Section::new().child(Label::new(message)))
-                    .footer(
-                        ModalFooter::new().end_slot(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("close-window", "Close Window")
-                                        .style(ButtonStyle::Filled)
-                                        .layer(ElevationIndex::ModalSurface)
-                                        .on_click(cx.listener(move |_, _, window, _| {
-                                            window.remove_window();
-                                        })),
-                                )
-                                .when(can_reconnect, |el| {
-                                    el.child(
-                                        Button::new("reconnect", "Reconnect")
-                                            .style(ButtonStyle::Filled)
-                                            .layer(ElevationIndex::ModalSurface)
-                                            .start_icon(Icon::new(IconName::ArrowCircle))
-                                            .on_click(cx.listener(Self::handle_reconnect)),
-                                    )
-                                }),
-                        ),
-                    ),
+                    .child(Label::new("Disconnected").size(LabelSize::Small)),
+            )
+            .child(
+                Label::new(message)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .justify_end()
+                    .child(
+                        Button::new("dismiss-disconnected", "Dismiss")
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel(&menu::Cancel, window, cx);
+                            })),
+                    )
+                    .when(can_reconnect, |element| {
+                        element.child(
+                            Button::new("reconnect", "Reconnect")
+                                .style(ButtonStyle::Filled)
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(Self::handle_reconnect)),
+                        )
+                    }),
             )
     }
 }

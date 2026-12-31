@@ -47,6 +47,11 @@ fn focus_handle_is_reopenable(focus_handle: &FocusHandle, cx: &App) -> bool {
 }
 
 pub trait ModalView: ManagedView {
+    /// A non-blocking view reports on something running in the background. It lives beside
+    /// the ordinary modal, takes no focus, and is placed by the window rather than drawn as
+    /// an overlay.
+    const NON_BLOCKING: bool = false;
+
     fn on_before_dismiss(
         &mut self,
         _window: &mut Window,
@@ -103,13 +108,14 @@ impl<V: ModalView> ModalViewHandle for Entity<V> {
 
 pub struct ActiveModal {
     modal: Box<dyn ModalViewHandle>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: Vec<Subscription>,
     previous_focus_handle: Option<FocusHandle>,
     focus_handle: FocusHandle,
 }
 
 pub struct ModalLayer {
     active_modal: Option<ActiveModal>,
+    status_modal: Option<ActiveModal>,
     // Kept alive (hidden) rather than dropped on dismissal so `ReopenLastPicker`
     // can reveal it again with its exact prior state. Left intact across
     // non-reopenable modals (e.g. the command palette), which may trigger the reopen.
@@ -136,6 +142,7 @@ impl ModalLayer {
     pub fn new() -> Self {
         Self {
             active_modal: None,
+            status_modal: None,
             stashed_modal: None,
             reveal_stash_when_free: false,
             dismiss_on_focus_lost: false,
@@ -154,6 +161,10 @@ impl ModalLayer {
         V: ModalView,
         B: FnOnce(&mut Window, &mut Context<V>) -> V,
     {
+        if V::NON_BLOCKING {
+            self.toggle_status_modal(window, cx, build_view);
+            return;
+        }
         // Opening a modal explicitly supersedes any reveal that was waiting for the
         // layer to become free.
         self.reveal_stash_when_free = false;
@@ -171,6 +182,67 @@ impl ModalLayer {
         cx.emit(ModalOpenedEvent);
     }
 
+    fn toggle_status_modal<V, B>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        build_view: B,
+    ) where
+        V: ModalView,
+        B: FnOnce(&mut Window, &mut Context<V>) -> V,
+    {
+        if let Some(status_modal) = &self.status_modal {
+            let should_close = status_modal.modal.view().downcast::<V>().is_ok();
+            let did_close = self.hide_status_modal(window, cx);
+            if should_close || !did_close {
+                return;
+            }
+        }
+        let modal = cx.new(|cx| build_view(window, cx));
+        let dismiss_subscription =
+            cx.subscribe_in(&modal, window, |this, _, _: &DismissEvent, window, cx| {
+                this.hide_status_modal(window, cx);
+            });
+        self.status_modal = Some(ActiveModal {
+            modal: Box::new(modal),
+            _subscriptions: vec![dismiss_subscription],
+            previous_focus_handle: window.focused(cx),
+            focus_handle: cx.focus_handle(),
+        });
+        cx.notify();
+    }
+
+    fn hide_status_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(status_modal) = self.status_modal.as_mut() else {
+            return false;
+        };
+        if !matches!(
+            status_modal.modal.on_before_dismiss(window, cx),
+            DismissDecision::Dismiss(true)
+        ) {
+            return false;
+        }
+        if let Some(status_modal) = self.status_modal.take() {
+            if let Some(previous_focus) = status_modal.previous_focus_handle
+                && status_modal
+                    .modal
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            {
+                previous_focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+        true
+    }
+
+    /// The non-blocking view currently shown, if any.
+    pub fn status_view(&self) -> Option<AnyView> {
+        self.status_modal
+            .as_ref()
+            .map(|status_modal| status_modal.modal.view())
+    }
+
     /// Shows a modal and sets up subscriptions for dismiss events and focus tracking.
     /// The modal is automatically focused after being shown.
     fn show_modal(
@@ -185,7 +257,7 @@ impl ModalLayer {
         let dismiss_subscription = modal.subscribe_dismiss(window, cx);
         self.active_modal = Some(ActiveModal {
             modal,
-            _subscriptions: [
+            _subscriptions: vec![
                 dismiss_subscription,
                 cx.on_focus_out(&focus_handle, window, |this, _event, window, cx| {
                     if this.dismiss_on_focus_lost {
@@ -271,13 +343,15 @@ impl ModalLayer {
         true
     }
 
-    /// Returns the currently active modal if it is of type `V`.
+    /// Returns the currently active modal or non-blocking view if it is of type `V`.
     pub fn active_modal<V>(&self) -> Option<Entity<V>>
     where
         V: 'static,
     {
-        let active_modal = self.active_modal.as_ref()?;
-        active_modal.modal.view().downcast::<V>().ok()
+        [&self.active_modal, &self.status_modal]
+            .into_iter()
+            .flatten()
+            .find_map(|modal| modal.modal.view().downcast::<V>().ok())
     }
 
     pub fn has_active_modal(&self) -> bool {

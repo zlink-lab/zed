@@ -21,7 +21,7 @@ use remote::RemoteConnectionOptions;
 pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
 pub use remote_connections::{navigate_to_positions, open_remote_project};
 
-use disconnected_overlay::DisconnectedOverlay;
+pub use disconnected_overlay::DisconnectedOverlay;
 use fuzzy_nucleo::{
     MaxResults, StringMatch, StringMatchCandidate, StringMatchOptions, match_strings,
 };

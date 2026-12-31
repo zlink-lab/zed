@@ -29,10 +29,10 @@ use feature_flags::{
     AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
 use gpui::{
-    Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
-    FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
-    TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle, linear_color_stop,
-    linear_gradient, list, prelude::*, px,
+    Action as _, AnyElement, AnyView, App, ClickEvent, Context, Decorations, DismissEvent, Entity,
+    EntityId, FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render,
+    SharedString, Task, TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle,
+    linear_color_stop, linear_gradient, list, prelude::*, px,
 };
 use itertools::Itertools;
 use language_model::LanguageModelRegistry;
@@ -42,8 +42,10 @@ use menu::{
 use notifications::status_toast::StatusToast;
 use platform_title_bar::apply_title_bar_insets;
 use project::{AgentId, AgentRegistryStore, Event as ProjectEvent, WorktreeId};
+use recent_projects::DisconnectedOverlay;
 use recent_projects::sidebar_recent_projects::SidebarRecentProjects;
 use remote::RemoteConnectionOptions;
+use remote_connection::RemoteConnectionModal;
 use ui::utils::platform_title_bar_height;
 
 use serde::{Deserialize, Serialize};
@@ -1118,6 +1120,9 @@ impl Sidebar {
         .detach();
 
         self.observe_docks(workspace, cx);
+
+        let modal_layer = workspace.read(cx).modal_layer().clone();
+        cx.observe(&modal_layer, |_, _, cx| cx.notify()).detach();
 
         if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
             self.subscribe_to_agent_panel(workspace, &agent_panel, window, cx);
@@ -2324,6 +2329,30 @@ impl Sidebar {
             }
         };
 
+        let rendered = match entry {
+            ListEntry::ProjectHeader { key, .. } => {
+                let statuses = self
+                    .multi_workspace
+                    .upgrade()
+                    .map(|multi_workspace| self.connection_statuses(multi_workspace.read(cx), cx))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(status_key, _)| status_key == key)
+                    .map(|(_, view)| view)
+                    .collect::<Vec<_>>();
+                if statuses.is_empty() {
+                    rendered
+                } else {
+                    v_flex()
+                        .w_full()
+                        .child(rendered)
+                        .children(statuses)
+                        .into_any_element()
+                }
+            }
+            _ => rendered,
+        };
+
         if is_group_header_after_first {
             v_flex()
                 .w_full()
@@ -2334,6 +2363,59 @@ impl Sidebar {
         } else {
             rendered
         }
+    }
+
+    /// Connection progress and lost connections, each with the project group it belongs to.
+    /// A group that is connecting does not also report that it is disconnected.
+    fn connection_statuses(
+        &self,
+        multi_workspace: &MultiWorkspace,
+        cx: &App,
+    ) -> Vec<(ProjectGroupKey, AnyView)> {
+        let group_keys = || {
+            self.contents
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ListEntry::ProjectHeader { key, .. } => Some(key),
+                    _ => None,
+                })
+        };
+        let workspaces = multi_workspace.workspaces().collect::<Vec<_>>();
+
+        let mut statuses = Vec::new();
+        for workspace in &workspaces {
+            let Some(modal) = workspace.read(cx).active_modal::<RemoteConnectionModal>(cx) else {
+                continue;
+            };
+            let view = AnyView::from(modal.clone());
+            let modal = modal.read(cx);
+            let same_host = |key: &&ProjectGroupKey| {
+                key.host()
+                    .is_some_and(|host| host.identity() == modal.connection_options().identity())
+            };
+            let paths = PathList::new(modal.paths());
+            let key = group_keys()
+                .filter(same_host)
+                .find(|key| *key.path_list() == paths)
+                .or_else(|| group_keys().find(same_host));
+            if let Some(key) = key {
+                statuses.push((key.clone(), view));
+            }
+        }
+        for workspace in &workspaces {
+            let workspace = workspace.read(cx);
+            let Some(overlay) = workspace.active_modal::<DisconnectedOverlay>(cx) else {
+                continue;
+            };
+            let key = workspace.project_group_key(cx);
+            if group_keys().any(|candidate| *candidate == key)
+                && !statuses.iter().any(|(connecting, _)| *connecting == key)
+            {
+                statuses.push((key, AnyView::from(overlay)));
+            }
+        }
+        statuses
     }
 
     fn render_remote_project_icon(
@@ -7920,6 +8002,19 @@ impl WorkspaceSidebar for Sidebar {
 
     fn is_threads_list_view_active(&self) -> bool {
         matches!(self.view, SidebarView::ThreadList)
+    }
+
+    fn shows_status_view(
+        &self,
+        multi_workspace: &MultiWorkspace,
+        view: EntityId,
+        cx: &App,
+    ) -> bool {
+        self.is_threads_list_view_active()
+            && self
+                .connection_statuses(multi_workspace, cx)
+                .iter()
+                .any(|(_, status)| status.entity_id() == view)
     }
 
     fn side(&self, cx: &App) -> SidebarSide {
