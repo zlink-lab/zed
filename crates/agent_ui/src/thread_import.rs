@@ -104,7 +104,7 @@ struct AgentEntry {
 }
 
 #[derive(Clone)]
-enum AgentImportStatus {
+pub(crate) enum AgentImportStatus {
     Loading,
     Ready { importable_count: usize },
     Unsupported,
@@ -672,10 +672,10 @@ fn resolve_agent_connection_stores(
     stores
 }
 
-struct AgentSessionFetchResult {
-    agent_id: AgentId,
-    sessions_by_agent: Vec<SessionByAgent>,
-    status: AgentImportStatus,
+pub(crate) struct AgentSessionFetchResult {
+    pub(crate) agent_id: AgentId,
+    pub(crate) sessions_by_agent: Vec<SessionByAgent>,
+    pub(crate) status: AgentImportStatus,
 }
 
 #[derive(Default)]
@@ -686,7 +686,7 @@ struct AgentSessionFetchStats {
     errors: Vec<SharedString>,
 }
 
-fn fetch_sessions_for_agent(
+pub(crate) fn fetch_sessions_for_agent(
     agent_id: AgentId,
     existing_sessions: HashSet<acp::SessionId>,
     stores: Vec<Entity<AgentConnectionStore>>,
@@ -820,13 +820,13 @@ async fn collect_all_sessions(
 }
 
 #[derive(Clone)]
-struct SessionByAgent {
-    agent_id: AgentId,
-    remote_connection: Option<RemoteConnectionOptions>,
-    sessions: Vec<acp_thread::AgentSessionInfo>,
+pub(crate) struct SessionByAgent {
+    pub(crate) agent_id: AgentId,
+    pub(crate) remote_connection: Option<RemoteConnectionOptions>,
+    pub(crate) sessions: Vec<acp_thread::AgentSessionInfo>,
 }
 
-fn count_importable_threads_by_agent(
+pub(crate) fn count_importable_threads_by_agent(
     sessions_by_agent: &[SessionByAgent],
     existing_sessions: &HashSet<acp::SessionId>,
 ) -> HashMap<AgentId, usize> {
@@ -852,7 +852,7 @@ fn count_importable_threads_by_agent(
     counts_by_agent
 }
 
-fn collect_importable_threads(
+pub(crate) fn collect_importable_threads(
     sessions_by_agent: Vec<SessionByAgent>,
     mut existing_sessions: HashSet<acp::SessionId>,
 ) -> Vec<ThreadMetadata> {
