@@ -5742,6 +5742,18 @@ impl AgentPanel {
                                 let root_thread_view =
                                     conversation_view.read(cx).root_thread_view();
                                 if let Some(thread_view) = root_thread_view {
+                                    let session_id = thread_view
+                                        .read(cx)
+                                        .thread
+                                        .read(cx)
+                                        .session_id()
+                                        .to_string();
+                                    menu = crate::add_handoff_menu_entry(
+                                        menu,
+                                        session_id,
+                                        workspace.clone(),
+                                        cx,
+                                    );
                                     let workspace = workspace.clone();
                                     menu = menu.entry("Open Thread as Markdown", None, {
                                         move |window, cx| {

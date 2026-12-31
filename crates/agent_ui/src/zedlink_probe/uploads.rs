@@ -896,17 +896,31 @@ pub(super) fn context_save(
     };
     if !params_contain_only(
         &request.params,
-        &["instance_id", "epoch", "thread_id", "name"],
+        &["instance_id", "epoch", "thread_id", "name", "handoff"],
     ) || !valid_context_name(name)
     {
         return Task::ready(error(&request_id, "INVALID_REQUEST"));
     }
-    let thread = match exposed_thread_entry(thread_id, state, cx) {
-        Ok((thread, _)) => thread,
+    let handoff = match request.params.get("handoff") {
+        Some(Value::Bool(handoff)) => *handoff,
+        None => false,
+        _ => return Task::ready(error(&request_id, "INVALID_REQUEST")),
+    };
+    if handoff && !state.permissions.get().session_creation {
+        return Task::ready(error(&request_id, "UNSUPPORTED_CAPABILITY"));
+    }
+    let (thread, view) = match exposed_thread_entry(thread_id, state, cx) {
+        Ok(entry) => entry,
         Err(code) => return Task::ready(error(&request_id, code)),
     };
+    let project = thread.read(cx).project().clone();
+    let Some(worktree) = upload_worktree(&project, cx) else {
+        return Task::ready(error(&request_id, "UPLOAD_FAILED"));
+    };
+    if handoff && !view.update(cx, |view, cx| view.pause_for_handoff(cx)) {
+        return Task::ready(error(&request_id, "BUSY"));
+    }
     let thread = thread.read(cx);
-    let project = thread.project().clone();
     let title = thread
         .title()
         .map_or_else(|| "Conversation".to_string(), |title| title.to_string());
@@ -919,9 +933,6 @@ pub(super) fn context_save(
             )
         }),
     );
-    let Some(worktree) = upload_worktree(&project, cx) else {
-        return Task::ready(error(&request_id, "UPLOAD_FAILED"));
-    };
     let Some(project_id) = workspaces::thread_workspace_value(&project, cx)["project_id"]
         .as_str()
         .map(str::to_string)
@@ -954,6 +965,24 @@ fn valid_context_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+pub(super) fn handoff_attachment(
+    project: &Entity<Project>,
+    path: &str,
+    cx: &App,
+) -> std::result::Result<PathBuf, &'static str> {
+    let name = path
+        .strip_prefix(".zlink/ctx/")
+        .and_then(|file| file.strip_suffix(".md"))
+        .filter(|name| valid_context_name(name));
+    if name.is_none() || !project.read(cx).is_local() {
+        return Err("FILE_UNAVAILABLE");
+    }
+    let worktree = upload_worktree(project, cx).ok_or("FILE_UNAVAILABLE")?;
+    let root =
+        fs::canonicalize(worktree.read(cx).abs_path().as_ref()).map_err(|_| "FILE_UNAVAILABLE")?;
+    super::local_upload_file(&root, path)
 }
 
 /// The conversation as Markdown, headed by the line each user message starts on, so that the
@@ -1003,34 +1032,75 @@ async fn write_context(
         .map_err(|_| "UPLOAD_FAILED")?
         .into_arc();
     let abs_path = worktree.read_with(cx, |worktree, _| worktree.absolutize(&rel_path));
-    let value = json!({
+    let local = project.read_with(cx, |project, _| project.is_local());
+    let size = if local {
+        let root = worktree.read_with(cx, |worktree, _| worktree.abs_path().to_path_buf());
+        let relative_path = relative_path.to_owned();
+        cx.background_spawn(async move { write_local_context(&root, &relative_path, &document) })
+            .await
+            .map_err(|write_error| {
+                log::warn!("ZedLink context file could not be written: {write_error:#}");
+                "UPLOAD_FAILED"
+            })?
+    } else {
+        let exists = project
+            .read_with(cx, |project, cx| project.host_path_is_dir(&abs_path, cx))
+            .ok_or("UPLOAD_FAILED")?
+            .await
+            .map_err(|check_error| {
+                log::warn!("ZedLink context file check failed: {check_error:#}");
+                "UPLOAD_FAILED"
+            })?;
+        if exists == Some(true) {
+            return Err("UPLOAD_FAILED");
+        }
+        let size = document.len() as u64;
+        if exists.is_none() {
+            worktree
+                .update(cx, |worktree, cx| {
+                    worktree.create_entry(rel_path, false, Some(document.into_bytes()), cx)
+                })
+                .await
+                .map_err(|write_error| {
+                    log::warn!("ZedLink context file could not be written: {write_error:#}");
+                    "UPLOAD_FAILED"
+                })?;
+        }
+        size
+    };
+    exclude_from_git_once(state, project_id, project, worktree, cx).await;
+    Ok(json!({
         "relative_path": relative_path,
         "abs_path": abs_path.to_string_lossy(),
-        "size": document.len(),
-    });
-    let exists = project
-        .read_with(cx, |project, cx| project.host_path_is_dir(&abs_path, cx))
-        .ok_or("UPLOAD_FAILED")?
-        .await
-        .map_err(|check_error| {
-            log::warn!("ZedLink context file check failed: {check_error:#}");
-            "UPLOAD_FAILED"
-        })?;
-    // The caller repeats a request whose answer it did not get in time.
-    if exists.is_some() {
-        return Ok(value);
+        "size": size,
+        "local": local,
+    }))
+}
+
+fn write_local_context(root: &Path, relative_path: &str, document: &str) -> Result<u64> {
+    let root = fs::canonicalize(root)?;
+    let directory = root.join(CONTEXT_DIRECTORY);
+    fs::create_dir_all(&directory)?;
+    anyhow::ensure!(
+        fs::canonicalize(&directory)? == directory,
+        "Context directory is a symlink"
+    );
+    let target = root.join(relative_path);
+    let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+    temporary.write_all(document.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    match temporary.persist_noclobber(&target) {
+        Ok(file) => Ok(file.metadata()?.len()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(&target)?;
+            anyhow::ensure!(
+                metadata.file_type().is_file(),
+                "Context path is not a regular file"
+            );
+            Ok(metadata.len())
+        }
+        Err(error) => Err(error.into()),
     }
-    worktree
-        .update(cx, |worktree, cx| {
-            worktree.create_entry(rel_path, false, Some(document.into_bytes()), cx)
-        })
-        .await
-        .map_err(|write_error| {
-            log::warn!("ZedLink context file could not be written: {write_error:#}");
-            "UPLOAD_FAILED"
-        })?;
-    exclude_from_git_once(state, project_id, project, worktree, cx).await;
-    Ok(value)
 }
 
 async fn exclude_uploads_from_git(
@@ -1346,6 +1416,25 @@ mod tests {
         for name in ["", "a/b", "..", "a.md", "имя", &"a".repeat(65)] {
             assert!(!valid_context_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn repeating_context_save_keeps_the_first_completed_file() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let relative_path = ".zlink/ctx/handoff.md";
+        assert_eq!(
+            write_local_context(workspace.path(), relative_path, "first")?,
+            5
+        );
+        assert_eq!(
+            write_local_context(workspace.path(), relative_path, "later snapshot")?,
+            5
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.path().join(relative_path))?,
+            "first"
+        );
+        Ok(())
     }
 
     #[test]

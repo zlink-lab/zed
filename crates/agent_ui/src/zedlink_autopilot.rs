@@ -12,11 +12,12 @@ use std::{
 };
 
 use acp_thread::AcpThread;
+use agent_client_protocol::v2::schema::SessionId;
 use chrono::{DateTime, Local, NaiveTime, TimeZone as _};
 use editor::{Editor, EditorElement, EditorStyle};
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Global, Render,
-    SharedString, Task, TextStyle, WeakEntity, Window,
+    App, AsyncWindowContext, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    Global, PromptLevel, Render, SharedString, Task, TextStyle, WeakEntity, Window,
 };
 use notifications::status_toast::StatusToast;
 use serde::Deserialize;
@@ -31,6 +32,8 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::message_editor::MessageEditor;
+use crate::thread_metadata_store::ThreadMetadataStore;
+use crate::{AgentPanel, AgentThreadSource};
 
 const POLL_EVERY: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,6 +89,9 @@ impl Failure {
                 "UNKNOWN_JOB" => "Этой задачи уже нет".into(),
                 "UNKNOWN_TARGET" => "Gateway не настроен на этот Zed".into(),
                 "INVALID_REQUEST" => "Gateway не принял запрос: проверьте текст и время".into(),
+                "HANDOFF_AGENT_UNAVAILABLE" => "No other agent is available in this workspace.".into(),
+                "HANDOFF_STILL_PENDING" => "Handoff is paused. Choose Continue with Another Agent again to resume.".into(),
+                "HANDOFF_ZED_RESTARTED" => "Zed restarted during the handoff. Check the saved context and the new thread in the sidebar.".into(),
                 other => format!("Gateway отклонил запрос: {other}").into(),
             },
         }
@@ -324,6 +330,124 @@ fn show_toast(workspace: &WeakEntity<Workspace>, message: SharedString, ok: bool
             workspace.toggle_status_toast(toast, cx);
         })
         .log_err();
+}
+
+#[derive(Deserialize)]
+struct HandoffAgent {
+    id: String,
+    name: String,
+}
+
+pub fn add_handoff_menu_entry(
+    menu: ContextMenu,
+    session_id: String,
+    workspace: WeakEntity<Workspace>,
+    cx: &App,
+) -> ContextMenu {
+    let Some(gateway) = cx.try_global::<Gateway>().cloned() else {
+        return menu;
+    };
+    menu.entry("Continue with Another Agent…", None, move |window, cx| {
+        let workspace = workspace.clone();
+        let gateway = gateway.clone();
+        let session_id = session_id.clone();
+        window
+            .to_async(cx)
+            .spawn(async move |cx| {
+                match start_handoff(gateway, session_id, &workspace, cx).await {
+                    Ok(()) => {}
+                    Err(failure) => cx.update(|_, cx| {
+                        show_toast(&workspace, failure.message(), false, cx);
+                    })?,
+                }
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
+    })
+}
+
+async fn start_handoff(
+    gateway: Gateway,
+    source: String,
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> Result<(), Failure> {
+    let query = |params: Value, method: &'static str, cx: &AsyncWindowContext| {
+        let gateway = gateway.clone();
+        cx.background_executor()
+            .spawn(async move { call(&gateway, method, params) })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let options = loop {
+        let result = query(json!({"thread_id":source}), "thread.handoff.options", cx).await?;
+        if result["agents"].is_array() {
+            break result;
+        }
+        if !matches!(result["phase"].as_str(), Some("waiting" | "loading")) {
+            return Err(Failure::Outdated);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Failure::Refused("HANDOFF_STILL_PENDING".into()));
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(700))
+            .await;
+    };
+    let agents: Vec<HandoffAgent> =
+        serde_json::from_value(options["agents"].clone()).map_err(|_| Failure::Outdated)?;
+    if agents.is_empty() {
+        return Err(Failure::Refused("HANDOFF_AGENT_UNAVAILABLE".into()));
+    }
+    let resumed = options["handoff"].is_object();
+    let answers = agents
+        .iter()
+        .map(|agent| agent.name.as_str())
+        .chain(["Cancel"])
+        .collect::<Vec<_>>();
+    let answer = cx.prompt(
+        PromptLevel::Info,
+        if resumed { "Resume thread handoff?" } else { "Continue with another agent?" },
+        Some("Zed will save this conversation to .zlink/ctx, pause this thread, and start the selected agent in a new thread."),
+        &answers,
+    ).await.ok();
+    let Some(agent) = answer.and_then(|answer| agents.get(answer)) else {
+        return Ok(());
+    };
+    let params = json!({"thread_id":source, "agent_id":agent.id});
+    for _ in 0..90 {
+        let result = query(params.clone(), "thread.handoff", cx).await?;
+        if result["phase"] == "ready" {
+            let id = result["thread_id"].as_str().ok_or(Failure::Outdated)?;
+            return workspace
+                .update_in(cx, |workspace, window, cx| {
+                    let session = SessionId::new(id.to_owned());
+                    let metadata = ThreadMetadataStore::try_global(cx)
+                        .and_then(|store| store.read(cx).entry_by_session(&session).cloned())
+                        .ok_or_else(|| Failure::Refused("HANDOFF_THREAD_UNAVAILABLE".into()))?;
+                    let panel = workspace
+                        .focus_panel::<AgentPanel>(window, cx)
+                        .ok_or_else(|| Failure::Refused("HANDOFF_THREAD_UNAVAILABLE".into()))?;
+                    panel.update(cx, |panel, cx| {
+                        panel.load_agent_thread(
+                            crate::Agent::from(metadata.agent_id.clone()),
+                            metadata.thread_id,
+                            Some(metadata.folder_paths().clone()),
+                            metadata.title(),
+                            true,
+                            AgentThreadSource::AgentPanel,
+                            window,
+                            cx,
+                        );
+                    });
+                    Ok(())
+                })
+                .map_err(|_| Failure::Offline)?;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(700))
+            .await;
+    }
+    Err(Failure::Refused("HANDOFF_STILL_PENDING".into()))
 }
 
 /// The button and its state for one thread.

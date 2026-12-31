@@ -280,6 +280,9 @@ impl ProbePermissions {
                 "thread.send.attachments_only",
                 "thread.context.save",
             ]);
+            if self.session_creation {
+                capabilities.push("thread.handoff");
+            }
             capabilities.extend([
                 "project.upload.begin",
                 "project.upload.chunk",
@@ -346,6 +349,7 @@ impl ProbePermissions {
 
     fn allows(self, method: &str, params: &Value) -> bool {
         match method {
+            "thread.handoff.send" => self.session_creation && self.attachments,
             "thread.create" | "thread.create.options" | "thread.rename" | "thread.unexpose" => {
                 self.session_creation
             }
@@ -1424,6 +1428,7 @@ fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
         "host.add" => workspaces::host_add(&request, state, cx),
         "thread.create" => create_thread(&request, state, cx),
         "thread.create.options" => create_thread_options(&request, state, cx),
+        "thread.handoff.send" => send_request(&request, state, cx),
         "thread.rename" => rename_thread(&request, state, cx),
         "thread.mark_read" => mark_thread_read(&request, state, cx),
         "thread.unexpose" => unexpose_thread(&request, state),
@@ -1889,27 +1894,42 @@ fn create_thread(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
 }
 
 fn create_thread_options(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
-    let panel = workspace::AppState::global(cx)
-        .workspace_store
-        .read(cx)
-        .workspaces()
-        .filter_map(|workspace| workspace.upgrade())
-        .find_map(|workspace| {
-            let workspace = workspace.read(cx);
-            let project = workspace.project().clone();
-            let matches_project = project
-                .read(cx)
-                .visible_worktrees(cx)
-                .any(|worktree| worktree.read(cx).abs_path().as_ref() == state.project_root);
-            matches_project
-                .then(|| {
-                    workspace
-                        .panel::<AgentPanel>(cx)
-                        .map(|panel| (panel, project))
-                })
-                .flatten()
-        });
-    let Some((_panel, project)) = panel else {
+    let mut source = None;
+    let project = if let Some(value) = request.params.get("thread_id") {
+        let Some(thread_id) = value.as_str() else {
+            return error(&request.request_id, "INVALID_REQUEST");
+        };
+        match exposed_thread_entry(thread_id, state, cx) {
+            Ok((thread, view)) => {
+                let thread = thread.read(cx);
+                let project = thread.project().clone();
+                let workspace = workspaces::thread_workspace_value(&project, cx);
+                source = Some(json!({
+                    "project_id": workspace["project_id"],
+                    "agent_id": thread_agent_value(&view, cx)["id"],
+                    "title": thread.title().map(|title| title.to_string()),
+                }));
+                Some(project)
+            }
+            Err(code) => return error(&request.request_id, code),
+        }
+    } else {
+        workspace::AppState::global(cx)
+            .workspace_store
+            .read(cx)
+            .workspaces()
+            .filter_map(|workspace| workspace.upgrade())
+            .find_map(|workspace| {
+                let workspace = workspace.read(cx);
+                let project = workspace.project().clone();
+                let matches_project = project
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .any(|worktree| worktree.read(cx).abs_path().as_ref() == state.project_root);
+                (matches_project && workspace.panel::<AgentPanel>(cx).is_some()).then_some(project)
+            })
+    };
+    let Some(project) = project else {
         return error(&request.request_id, "INSTANCE_UNAVAILABLE");
     };
     let agent_store = project.read(cx).agent_server_store().clone();
@@ -1932,6 +1952,7 @@ fn create_thread_options(request: &ProbeRequest, state: &ProbeState, cx: &mut Ap
             "instance_id": state.instance_id,
             "epoch": state.epoch,
             "project": state.project_root.file_name().and_then(|name| name.to_str()),
+            "source": source,
             "agents": agents,
         }),
     )
@@ -4900,6 +4921,28 @@ fn attachment_content(
     cx: &App,
 ) -> std::result::Result<Vec<acp::ContentBlock>, &'static str> {
     let mut content = Vec::new();
+    if request.method == "thread.handoff.send"
+        && let Some(path) = request.params.get("handoff_path")
+    {
+        let Some(path) = path.as_str() else {
+            return Err("INVALID_REQUEST");
+        };
+        let thread = exposed_thread_for_request(request, state, cx)?;
+        let project = thread.read(cx).project();
+        let absolute = uploads::handoff_attachment(project, path, cx)?;
+        let (text, truncated) = read_project_text(&absolute)?;
+        if truncated {
+            return Err("FILE_TOO_LARGE");
+        }
+        let uri = url::Url::from_file_path(&absolute)
+            .map_err(|_| "FILE_UNAVAILABLE")?
+            .to_string();
+        content.push(acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+            acp::EmbeddedResourceResource::TextResourceContents(acp::TextResourceContents::new(
+                text, uri,
+            )),
+        )));
+    }
     let context_paths = match request.params.get("context_paths") {
         None => &[][..],
         Some(Value::Array(paths)) if paths.len() <= MAX_ATTACHMENTS => paths.as_slice(),
