@@ -602,6 +602,8 @@ actions!(
         ScrollDown,
         /// Toggles the selected commit's changed files between flat and tree views.
         ToggleChangedFilesView,
+        /// Reloads the git graph from the repository.
+        Refresh,
     ]
 );
 
@@ -1505,6 +1507,33 @@ impl GitGraph {
         self.context_menu = None;
         cx.emit(ItemEvent::Edit);
         cx.notify();
+    }
+
+    fn refresh(&mut self, _: &Refresh, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+
+        let selected_sha = self
+            .selected_entry_idx
+            .and_then(|idx| self.graph_data.commits.get(idx))
+            .map(|commit| commit.data.sha);
+
+        self.pending_select_sha = selected_sha.or(self.pending_select_sha);
+        self.selected_entry_idx = None;
+        self.hovered_entry_idx = None;
+        self.selected_commit_diff = None;
+        self.selected_commit_diff_stats = None;
+        self._commit_diff_task = None;
+        self.selected_commit_message = None;
+        self._selected_commit_message_task = None;
+        self.changed_files_expanded_dirs.clear();
+
+        repository.update(cx, |repository, _| {
+            repository.clear_graph_data(&self.log_source, self.log_order);
+        });
+        self.invalidate_state(cx);
+        self.fetch_initial_graph_data(cx);
     }
 
     /// Computes the height of a single commit row in the git graph.
@@ -3022,6 +3051,18 @@ impl GitGraph {
                             ),
                     ),
             )
+            .child({
+                let focus_handle = self.focus_handle.clone();
+                IconButton::new("git-graph-refresh", IconName::RotateCw)
+                    .shape(ui::IconButtonShape::Square)
+                    .icon_size(IconSize::Small)
+                    .tooltip(move |_, cx| {
+                        Tooltip::for_action_in("Refresh Git Graph", &Refresh, &focus_handle, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.refresh(&Refresh, window, cx);
+                    }))
+            })
     }
 
     fn render_loading_spinner(&self, cx: &App) -> AnyElement {
@@ -4743,6 +4784,7 @@ impl Render for GitGraph {
             .on_action(cx.listener(Self::scroll_down))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::toggle_changed_files_view))
+            .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::focus_next_tab_stop))
             .on_action(cx.listener(Self::focus_previous_tab_stop))
             .on_action(cx.listener(|this, _: &SelectNextMatch, _window, cx| {
@@ -8746,6 +8788,144 @@ mod tests {
                 .as_ref()
                 .map(|m| m.message.entity_id());
             assert_eq!(message_entity_id, new_entity_id);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_refresh_reloads_graph_data_and_preserves_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+
+        let initial_head = Oid::from_bytes(&[1; 20]).unwrap();
+        let new_head = Oid::from_bytes(&[2; 20]).unwrap();
+        let rebased_head = Oid::from_bytes(&[3; 20]).unwrap();
+
+        fs.set_graph_commits(
+            Path::new("/project/.git"),
+            vec![Arc::new(InitialGraphCommitData {
+                sha: initial_head,
+                parents: smallvec![],
+                ref_names: vec!["HEAD -> main".into()],
+            })],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have a repository")
+        });
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace_weak,
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        git_graph.update(cx, |graph, cx| {
+            graph.select_commit_by_sha(initial_head, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.selected_entry_idx, Some(0));
+            assert_eq!(
+                graph
+                    .graph_data
+                    .commits
+                    .iter()
+                    .map(|commit| commit.data.sha)
+                    .collect::<Vec<_>>(),
+                vec![initial_head]
+            );
+        });
+
+        fs.set_graph_commits(
+            Path::new("/project/.git"),
+            vec![
+                Arc::new(InitialGraphCommitData {
+                    sha: new_head,
+                    parents: smallvec![initial_head],
+                    ref_names: vec!["HEAD -> main".into()],
+                }),
+                Arc::new(InitialGraphCommitData {
+                    sha: initial_head,
+                    parents: smallvec![],
+                    ref_names: vec!["tag: v1.0.0".into()],
+                }),
+            ],
+        );
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.refresh(&Refresh, window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(
+                graph
+                    .graph_data
+                    .commits
+                    .iter()
+                    .map(|commit| (commit.data.sha, commit.data.ref_names.clone()))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (new_head, vec![SharedString::from("HEAD -> main")]),
+                    (initial_head, vec![SharedString::from("tag: v1.0.0")]),
+                ]
+            );
+            assert_eq!(graph.selected_entry_idx, Some(1));
+            assert_eq!(graph.pending_select_sha, None);
+        });
+
+        fs.set_graph_commits(
+            Path::new("/project/.git"),
+            vec![Arc::new(InitialGraphCommitData {
+                sha: rebased_head,
+                parents: smallvec![],
+                ref_names: vec!["HEAD -> main".into()],
+            })],
+        );
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.refresh(&Refresh, window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(
+                graph
+                    .graph_data
+                    .commits
+                    .iter()
+                    .map(|commit| commit.data.sha)
+                    .collect::<Vec<_>>(),
+                vec![rebased_head]
+            );
+            assert_eq!(graph.selected_entry_idx, None);
+            assert_eq!(graph.pending_select_sha, None);
         });
     }
 }
