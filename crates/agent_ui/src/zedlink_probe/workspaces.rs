@@ -22,7 +22,8 @@ const RELEASE_MEMORY_DELAY: Duration = Duration::from_secs(10);
 pub(super) struct WorkspaceState {
     opening: RefCell<HashSet<String>>,
     open_errors: RefCell<HashMap<String, String>>,
-    pending_thread_exposures: RefCell<HashSet<String>>,
+    pub(super) pending_thread_exposures: RefCell<HashSet<String>>,
+    pub(super) imports: super::imports::ImportState,
     added_hosts: RefCell<Vec<SshConnectionOptions>>,
     browse_projects: RefCell<HashMap<String, BrowseConnection>>,
     directories: RefCell<HashMap<(String, String), DirectoryRecord>>,
@@ -120,7 +121,7 @@ pub(super) fn thread_workspace_value(project: &Entity<project::Project>, cx: &Ap
     })
 }
 
-fn host_label(options: Option<&RemoteConnectionOptions>) -> String {
+pub(super) fn host_label(options: Option<&RemoteConnectionOptions>) -> String {
     match options {
         None => "This computer".to_string(),
         Some(options) => options.display_name(),
@@ -150,7 +151,7 @@ pub(super) fn is_saved_thread(session_id: &str, cx: &App) -> bool {
 
 /// Saved threads only record the agent id; external agents get their display
 /// name from an agent server store of an open project.
-fn saved_thread_agent_name(agent_id: &project::AgentId, cx: &App) -> String {
+pub(super) fn saved_thread_agent_name(agent_id: &project::AgentId, cx: &App) -> String {
     if agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
         return "Zed Agent".to_string();
     }
@@ -169,7 +170,7 @@ fn saved_thread_agent_name(agent_id: &project::AgentId, cx: &App) -> String {
         .unwrap_or_else(|| agent_id.to_string())
 }
 
-fn multi_workspace_windows(cx: &App) -> Vec<WindowHandle<MultiWorkspace>> {
+pub(super) fn multi_workspace_windows(cx: &App) -> Vec<WindowHandle<MultiWorkspace>> {
     cx.windows()
         .into_iter()
         .filter_map(|window: AnyWindowHandle| window.downcast::<MultiWorkspace>())
@@ -310,6 +311,32 @@ fn collect_hosts(state: &WorkspaceState, cx: &App) -> Vec<HostRecord> {
         }
     }
     hosts
+}
+
+/// The host id and folders behind a `workspace.list` `project_id`.
+pub(super) fn project_location(
+    project_id: &str,
+    state: &ProbeState,
+    cx: &App,
+) -> Option<(String, Vec<PathBuf>)> {
+    collect_hosts(&state.workspaces, cx)
+        .into_iter()
+        .find_map(|host| {
+            let paths = host
+                .projects
+                .keys()
+                .find(|paths| self::project_id(&host.id, paths) == project_id)?
+                .clone();
+            Some((host.id, paths))
+        })
+}
+
+/// Id and label of every host `workspace.list` reports.
+pub(super) fn known_hosts(state: &ProbeState, cx: &App) -> Vec<(String, String)> {
+    collect_hosts(&state.workspaces, cx)
+        .into_iter()
+        .map(|host| (host.id, host_label(host.options.as_ref())))
+        .collect()
 }
 
 fn host_value(
@@ -479,7 +506,7 @@ pub(super) fn other_local_roots(state: &ProbeState, cx: &App) -> Vec<PathBuf> {
         .collect()
 }
 
-fn probe_state(cx: &App) -> Option<Rc<ProbeState>> {
+pub(super) fn probe_state(cx: &App) -> Option<Rc<ProbeState>> {
     cx.try_global::<ProbeGlobal>()
         .map(|global| global.0.clone())
 }

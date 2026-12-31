@@ -3312,6 +3312,23 @@ impl AgentPanel {
         self.remove_thread_internal(id, true, window, cx);
     }
 
+    /// Unloads a thread but keeps it saved, so that loading it again reads the session
+    /// from its agent.
+    pub(crate) fn zedlink_release_thread(
+        &mut self,
+        id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_retained_thread(&id);
+        if self.active_thread_id(cx) == Some(id) {
+            self.base_view = BaseView::Uninitialized;
+            self.refresh_base_view_subscriptions(window, cx);
+            cx.emit(AgentPanelEvent::ActiveViewChanged);
+            cx.notify();
+        }
+    }
+
     pub fn remove_thread_without_activating_draft(
         &mut self,
         id: ThreadId,

@@ -76,6 +76,7 @@ const MAX_TERMINAL_INPUT_BYTES: usize = 16 * 1024;
 const MAX_SEND_TEXT_BYTES: usize = 32 * 1024;
 
 mod disk_project;
+mod imports;
 mod remote_files;
 mod request_records;
 mod uploads;
@@ -271,6 +272,10 @@ impl ProbePermissions {
                 "host.directory",
                 "host.add",
                 "instance.quit",
+                "import.scan",
+                "import.run",
+                "history.list",
+                "thread.reload",
             ]);
         }
         if self.attachments {
@@ -354,7 +359,8 @@ impl ProbePermissions {
                 self.session_creation
             }
             "workspace.list" | "workspace.open" | "workspace.close" | "thread.open"
-            | "host.directory" | "host.add" | "instance.quit" => self.workspace_control,
+            | "host.directory" | "host.add" | "instance.quit" | "import.scan" | "import.run"
+            | "history.list" | "thread.reload" => self.workspace_control,
             "thread.rewind_image"
             | "thread.rewind"
             | "thread.context.save"
@@ -1424,6 +1430,10 @@ fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Va
         "workspace.open" => workspaces::workspace_open(&request, state, cx),
         "workspace.close" => workspaces::workspace_close(&request, state, cx),
         "thread.open" => workspaces::thread_open(&request, state, cx),
+        "import.scan" => imports::import_scan(&request, state, cx),
+        "import.run" => imports::import_run(&request, state, cx),
+        "history.list" => imports::history_list(&request, state, cx),
+        "thread.reload" => imports::thread_reload(&request, state, cx),
         "host.directory" => workspaces::host_directory(&request, state, cx),
         "host.add" => workspaces::host_add(&request, state, cx),
         "thread.create" => create_thread(&request, state, cx),
