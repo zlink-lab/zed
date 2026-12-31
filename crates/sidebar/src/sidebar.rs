@@ -6536,7 +6536,7 @@ impl Sidebar {
                     let markdown_title = markdown_title.clone();
                     let rename_title = rename_title.clone();
                     let folder_paths = folder_paths.clone();
-                    ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
+                    ContextMenu::build(_window, cx, move |mut menu, _window, cx| {
                         menu = menu.entry("Rename Title", None, {
                             let sidebar = sidebar.clone();
                             let rename_title = rename_title.clone();
@@ -6615,6 +6615,14 @@ impl Sidebar {
                             });
                         }
 
+                        if let Some(workspace) = thread_workspace.as_ref() {
+                            menu = agent_ui::add_handoff_menu_entry(
+                                menu,
+                                session_id.to_string(),
+                                workspace.downgrade(),
+                                cx,
+                            );
+                        }
                         menu.separator().entry("Archive Thread", None, {
                             let session_id = session_id.clone();
                             move |window, cx| {

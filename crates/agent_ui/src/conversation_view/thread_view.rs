@@ -775,6 +775,7 @@ pub struct ThreadView {
     pub plan_expanded: bool,
     pub queue_expanded: bool,
     steering_pending: bool,
+    handoff_cancel_turn: Option<u64>,
     pub editor_expanded: bool,
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
@@ -1347,6 +1348,7 @@ impl ThreadView {
             plan_expanded: false,
             queue_expanded: true,
             steering_pending: false,
+            handoff_cancel_turn: None,
             editor_expanded: false,
             should_be_following: false,
             editing_message: None,
@@ -3509,6 +3511,23 @@ impl ThreadView {
         self._cancel_task = Some(self.cancel_thread(&self.thread, cx));
         self.sync_generating_indicator(cx);
         cx.notify();
+    }
+
+    pub(crate) fn pause_for_handoff(&mut self, cx: &mut Context<Self>) -> bool {
+        self.message_queue.pause();
+        cx.notify();
+        let thread = self.thread.read(cx);
+        if let Some(turn) = thread.current_turn_id()
+            && self.handoff_cancel_turn != Some(turn)
+        {
+            self.handoff_cancel_turn = Some(turn);
+            self.cancel_generation(cx);
+            return false;
+        }
+        thread.foreground_activity() == ForegroundActivity::Idle
+            && !thread.has_unsettled_submissions()
+            && !self.is_loading_contents
+            && !self.steering_pending
     }
 
     fn cancel_tool_call(&self, tool_call_id: acp_v2::ToolCallId, cx: &mut Context<Self>) {
