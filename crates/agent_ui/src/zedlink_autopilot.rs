@@ -129,6 +129,10 @@ struct ThreadStatus {
     thread: ThreadFlags,
     /// The master switch of the autopilot.
     enabled: bool,
+    /// Compaction and the move to a new thread after a limit stop, for all chats.
+    /// `None` from a gateway that cannot do either.
+    #[serde(default)]
+    compact_enabled: Option<bool>,
     jobs: Vec<Job>,
 }
 
@@ -596,6 +600,33 @@ impl AutopilotControl {
             );
             if !status.enabled {
                 menu = menu.label("Автопилот выключен целиком в настройках");
+            }
+            if let Some(compacts) = status.compact_enabled {
+                let control = control.clone();
+                menu = menu.toggleable_entry(
+                    "Сжатие и новый тред при лимите (все чаты)",
+                    compacts,
+                    IconPosition::End,
+                    None,
+                    move |_window, cx| {
+                        let params = json!({"compact_enabled": !compacts});
+                        let message = if compacts {
+                            "Сжатие и новый тред при лимите выключены"
+                        } else {
+                            "Сжатие и новый тред при лимите включены"
+                        };
+                        control
+                            .update(cx, |this, cx| {
+                                this.request_and_report(
+                                    "autopilot.settings",
+                                    params,
+                                    message.to_owned(),
+                                    cx,
+                                )
+                            })
+                            .log_err();
+                    },
+                );
             }
 
             menu = menu.separator().header(if has_text {
@@ -1169,6 +1200,7 @@ mod tests {
         ThreadStatus {
             thread: ThreadFlags { auto_continue: on },
             enabled: true,
+            compact_enabled: None,
             jobs,
         }
     }

@@ -278,6 +278,7 @@ impl ProbePermissions {
                 "thread.attachments",
                 "thread.rewind_image",
                 "thread.send.attachments_only",
+                "thread.context.save",
             ]);
             capabilities.extend([
                 "project.upload.begin",
@@ -352,6 +353,7 @@ impl ProbePermissions {
             | "host.directory" | "host.add" | "instance.quit" => self.workspace_control,
             "thread.rewind_image"
             | "thread.rewind"
+            | "thread.context.save"
             | "project.upload.begin"
             | "project.upload.chunk"
             | "project.upload.commit"
@@ -1261,6 +1263,14 @@ fn dispatch_request(request: ProbeRequest, state: &Rc<ProbeState>, cx: &mut App)
             .allows(&request.method, &request.params)
     {
         return ProbeResponse::Pending(uploads::upload_commit(&request, state, cx));
+    }
+    if request.method == "thread.context.save"
+        && state
+            .permissions
+            .get()
+            .allows(&request.method, &request.params)
+    {
+        return ProbeResponse::Pending(uploads::context_save(&request, state, cx));
     }
     if request.method == "project.file"
         && state
