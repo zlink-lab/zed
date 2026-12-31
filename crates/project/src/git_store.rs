@@ -7331,6 +7331,11 @@ impl Repository {
         self.initial_graph_data.get(&(log_source, log_order))
     }
 
+    pub fn clear_graph_data(&mut self, log_source: &LogSource, log_order: LogOrder) {
+        self.initial_graph_data
+            .remove(&(log_source.clone(), log_order));
+    }
+
     pub fn search_commits(
         &mut self,
         log_source: LogSource,
