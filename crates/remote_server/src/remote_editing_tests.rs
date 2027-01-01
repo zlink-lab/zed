@@ -80,7 +80,7 @@ use util::{
     path,
     path_list::PathList,
     paths::{PathMatcher, PathStyle},
-    rel_path::rel_path,
+    rel_path::{RelPath, rel_path},
 };
 
 #[gpui::test]
@@ -3353,6 +3353,70 @@ async fn test_remote_resolve_abs_path(cx: &mut TestAppContext, server_cx: &mut T
             .await
             .expect("existing file path should resolve without canonicalization");
         assert_eq!(resolved_file_path.abs_path(), Some(path));
+    }
+}
+
+/// ZedLink opens any file of an SSH project this way: hidden ones and those outside of it.
+#[gpui::test]
+async fn test_remote_download_through_single_file_worktree(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({ "project1": { ".git": {}, ".zlink": {}, "README.md": "# project 1" } }),
+    )
+    .await;
+    fs.insert_tree(path!("/mnt/data"), json!({ "deck.pdf": "slides" }))
+        .await;
+    fs.insert_symlink(
+        path!("/code/project1/.zlink/deck.pdf"),
+        PathBuf::from(path!("/mnt/data/deck.pdf")),
+    )
+    .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let directory = tempfile::tempdir().unwrap();
+    for (index, path) in [
+        path!("/mnt/data/deck.pdf"),
+        path!("/code/project1/.zlink/deck.pdf"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let worktree = project
+            .update(cx, |project, cx| project.create_worktree(path, false, cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let (worktree_id, size) = worktree.read_with(cx, |worktree, _| {
+            (worktree.id(), worktree.root_entry().unwrap().size)
+        });
+        assert_eq!(size, 6, "{path}");
+        let destination = directory.path().join(index.to_string());
+        project
+            .update(cx, |project, cx| {
+                project.download_file(worktree_id, RelPath::empty_arc(), destination.clone(), cx)
+            })
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"slides", "{path}");
+
+        drop(worktree);
+        cx.run_until_parked();
+        project.read_with(cx, |project, cx| {
+            assert_eq!(project.worktrees(cx).count(), 1, "{path}");
+        });
     }
 }
 
